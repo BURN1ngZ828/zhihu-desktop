@@ -32,17 +32,18 @@ import {
   UserX,
   X,
 } from 'lucide-react';
-import type {
-  AccountInfo,
-  ArticleDetail,
-  CommentItem,
-  CommentsPage,
-  ContentKind,
-  FeedItem,
-  FontPreset,
-  QuestionAnswerSummary,
-  UserContentTab,
-  UserSettings,
+import {
+  DEFAULT_SETTINGS,
+  type AccountInfo,
+  type ArticleDetail,
+  type CommentItem,
+  type CommentsPage,
+  type ContentKind,
+  type FeedItem,
+  type FontPreset,
+  type QuestionAnswerSummary,
+  type UserContentTab,
+  type UserSettings,
 } from '@shared/types';
 import { PICKER_EMOTICON_KEYS, ZHIHU_EMOTICONS } from '@/utils/emojis';
 import {
@@ -61,7 +62,12 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { WindowControls } from './WindowControls';
 
 // Session-scoped caches: preserve unsent comment drafts, reading scroll positions & loaded question answers
-const commentDraftStore = new Map<string, string>();
+interface DraftSnapshot {
+  text: string;
+  replyTarget: { id: string; authorName: string; rootId: string } | null;
+}
+
+const commentDraftStore = new Map<string, DraftSnapshot>();
 const readingScrollStore = new Map<string, number>();
 const questionAnswersStore = new Map<
   string,
@@ -72,6 +78,16 @@ const userContentStore = new Map<
   { items: FeedItem[]; hasMore: boolean; nextOffset: number }
 >();
 const userActiveTabStore = new Map<string, UserContentTab>();
+
+function cleanQuestionExcerpt(raw: string): { text: string; imageCount: number } {
+  const matches = raw.match(/\[图片\]/g);
+  const imageCount = matches ? matches.length : 0;
+  const text = raw
+    .replace(/(\s*\[图片\]\s*)+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return { text, imageCount };
+}
 
 interface ExpandedChildState {
   items: CommentItem[];
@@ -202,14 +218,17 @@ export const ReaderPane: React.FC<Props> = ({
   const findInputRef = useRef<HTMLInputElement>(null);
   const composerBoxRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const lightboxRef = useRef<HTMLDivElement>(null);
   const commentsReqIdRef = useRef(0);
   const answersReqIdRef = useRef(0);
   const userReqIdRef = useRef(0);
+  const pendingLikeIdsRef = useRef<Set<string>>(new Set());
 
   const [typoOpen, setTypoOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [scrollPct, setScrollPct] = useState(0);
   const [isScrollable, setIsScrollable] = useState(false);
+  const [showStickyTitle, setShowStickyTitle] = useState(false);
   const [commentsInView, setCommentsInView] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
 
@@ -221,6 +240,7 @@ export const ReaderPane: React.FC<Props> = ({
   const [questionAnswersHasMore, setQuestionAnswersHasMore] = useState(false);
   const [questionAnswersOffset, setQuestionAnswersOffset] = useState(0);
   const [questionAnswersLoading, setQuestionAnswersLoading] = useState(false);
+  const [answersLoadError, setAnswersLoadError] = useState<string | null>(null);
   const loadedQuestionKeyRef = useRef<string | null>(null);
 
   // User profile content list (answers / articles / pins)
@@ -237,7 +257,7 @@ export const ReaderPane: React.FC<Props> = ({
   const [commentsLoading, setCommentsLoading] = useState(false);
   const [commentsLoadError, setCommentsLoadError] = useState<string | null>(null);
   const [expandedChildMap, setExpandedChildMap] = useState<Record<string, ExpandedChildState>>({});
-  const [loadingChildId, setLoadingChildId] = useState<string | null>(null);
+  const [loadingChildIds, setLoadingChildIds] = useState<Set<string>>(() => new Set());
   const [commentDraft, setCommentDraft] = useState('');
   const [replyTarget, setReplyTarget] = useState<{ id: string; authorName: string; rootId: string } | null>(null);
   const [submittingComment, setSubmittingComment] = useState(false);
@@ -254,6 +274,8 @@ export const ReaderPane: React.FC<Props> = ({
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [lightboxRotate, setLightboxRotate] = useState(0);
   const [lightboxScale, setLightboxScale] = useState(1);
+  const [lightboxOffset, setLightboxOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const lightboxDragRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(null);
   const lastLightboxSrcRef = useRef<string | null>(null);
   if (lightboxSrc) lastLightboxSrcRef.current = lightboxSrc;
 
@@ -263,6 +285,8 @@ export const ReaderPane: React.FC<Props> = ({
   const commentPopTimerRef = useRef<number | null>(null);
 
   const articleKey = detail ? `${detail.kind}:${detail.id}` : null;
+  const articleKeyRef = useRef<string | null>(null);
+  articleKeyRef.current = articleKey;
   const isQuestionPage = detail?.kind === 'question';
   const isUserPage = detail?.kind === 'user';
   const isCollectionLikePage = isQuestionPage || isUserPage;
@@ -298,30 +322,54 @@ export const ReaderPane: React.FC<Props> = ({
   );
   const prevDefaultOrderRef = useRef(settings.defaultCommentOrder);
 
+  const sanitizedCommentHtmlMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const collect = (list: CommentItem[]) => {
+      for (const item of list) {
+        map.set(`${item.id}:${item.contentHtml}`, sanitizeZhihuHtml(item.contentHtml, 'comment'));
+        if (item.childComments.length > 0) collect(item.childComments);
+      }
+    };
+    if (comments?.items) collect(comments.items);
+    for (const state of Object.values(expandedChildMap)) {
+      collect(state.items);
+    }
+    return map;
+  }, [comments?.items, expandedChildMap]);
+
   const updateDraft = useCallback(
-    (nextText: string) => {
+    (nextText: string, replyOverride?: { id: string; authorName: string; rootId: string } | null) => {
       setCommentDraft(nextText);
+      const nextReply = replyOverride !== undefined ? replyOverride : replyTarget;
       if (articleKey) {
-        if (nextText.trim()) commentDraftStore.set(articleKey, nextText);
-        else commentDraftStore.delete(articleKey);
+        if (nextText.trim() || nextReply) {
+          commentDraftStore.set(articleKey, { text: nextText, replyTarget: nextReply });
+        } else {
+          commentDraftStore.delete(articleKey);
+        }
       }
     },
-    [articleKey]
+    [articleKey, replyTarget]
   );
 
   // Reset / restore article-scoped states when switching content
   useEffect(() => {
     ++commentsReqIdRef.current;
+    ++answersReqIdRef.current;
     ++userReqIdRef.current;
     setComments(null);
     setCommentsLoading(false);
     setCommentsLoadError(null);
+    setQuestionAnswersLoading(false);
+    setAnswersLoadError(null);
+    setAnswerSort('default');
     setUserLoading(false);
     setUserLoadError(null);
     setExpandedChildMap({});
-    setReplyTarget(null);
+    setLoadingChildIds(new Set());
     setEmojiPickerOpen(false);
     setQuestionDescOpen(false);
+    setShowStickyTitle(false);
     setCommentsInView(false);
     setFindOpen(false);
     setTypoOpen(false);
@@ -329,6 +377,7 @@ export const ReaderPane: React.FC<Props> = ({
     setLightboxSrc(null);
     setLightboxRotate(0);
     setLightboxScale(1);
+    setLightboxOffset({ x: 0, y: 0 });
     setPendingDeleteCommentId(null);
     setVotePopTick(0);
     setPoppedCommentId(null);
@@ -340,22 +389,68 @@ export const ReaderPane: React.FC<Props> = ({
 
     let scrollRafId: number | null = null;
     if (articleKey) {
-      setCommentDraft(commentDraftStore.get(articleKey) || '');
+      const savedDraft = commentDraftStore.get(articleKey);
+      setCommentDraft(savedDraft?.text || '');
+      setReplyTarget(savedDraft?.replyTarget || null);
       const savedTop = readingScrollStore.get(articleKey) ?? 0;
       scrollRafId = window.requestAnimationFrame(() => {
         const el = scrollRef.current;
         if (!el) return;
         el.scrollTop = savedTop;
+        setShowStickyTitle(savedTop > 72);
         const total = el.scrollHeight - el.clientHeight;
         setIsScrollable(total > 80);
         setScrollPct(total > 60 ? Math.min(100, Math.max(0, Math.round((savedTop / total) * 100))) : 0);
       });
     } else {
       setCommentDraft('');
+      setReplyTarget(null);
       setScrollPct(0);
       setIsScrollable(false);
     }
 
+    if (detail?.kind === 'user' && detail.userProfile) {
+      const token = detail.userProfile.urlToken;
+      const preferredTab = userActiveTabStore.get(token) || detail.userInitialTab || 'answers';
+      const preferredCached = userContentStore.get(`${token}:${preferredTab}`);
+      if (preferredCached) {
+        setUserTab(preferredTab);
+        setUserItems(preferredCached.items);
+        setUserHasMore(preferredCached.hasMore);
+        setUserOffset(preferredCached.nextOffset);
+      } else {
+        const initTab = detail.userInitialTab || 'answers';
+        setUserTab(initTab);
+        const initPage = detail.userInitialPage;
+        if (initPage) {
+          const entry = {
+            items: initPage.items,
+            hasMore: initPage.hasMore,
+            nextOffset: initPage.nextOffset ?? initPage.items.length,
+          };
+          userContentStore.set(`${token}:${initTab}`, entry);
+          setUserItems(entry.items);
+          setUserHasMore(entry.hasMore);
+          setUserOffset(entry.nextOffset);
+        } else {
+          setUserItems([]);
+          setUserHasMore(false);
+          setUserOffset(0);
+        }
+      }
+    } else {
+      setUserItems([]);
+      setUserHasMore(false);
+      setUserOffset(0);
+    }
+
+    return () => {
+      if (scrollRafId !== null) window.cancelAnimationFrame(scrollRafId);
+    };
+  }, [articleKey, detail?.kind, detail?.userProfile, detail?.userInitialTab, detail?.userInitialPage]);
+
+  // Sync question answers list independently so answerSort switches don't reset reader scroll or comments
+  useEffect(() => {
     const qKey = detail?.questionId ? `${detail.questionId}:${answerSort}` : null;
     if (qKey) {
       const cachedPage = questionAnswersStore.get(qKey);
@@ -387,56 +482,7 @@ export const ReaderPane: React.FC<Props> = ({
       setQuestionAnswersOffset(0);
       loadedQuestionKeyRef.current = null;
     }
-
-    if (detail?.kind === 'user' && detail.userProfile) {
-      const token = detail.userProfile.urlToken;
-      const preferredTab = userActiveTabStore.get(token) || detail.userInitialTab || 'answers';
-      const preferredCached = userContentStore.get(`${token}:${preferredTab}`);
-      if (preferredCached) {
-        setUserTab(preferredTab);
-        setUserItems(preferredCached.items);
-        setUserHasMore(preferredCached.hasMore);
-        setUserOffset(preferredCached.nextOffset);
-      } else {
-        const initTab = detail.userInitialTab || 'answers';
-        setUserTab(initTab);
-        const initPage = detail.userInitialPage;
-        if (initPage) {
-          const entry = {
-            items: initPage.items,
-            hasMore: initPage.hasMore,
-            nextOffset: initPage.items.length,
-          };
-          userContentStore.set(`${token}:${initTab}`, entry);
-          setUserItems(entry.items);
-          setUserHasMore(entry.hasMore);
-          setUserOffset(entry.nextOffset);
-        } else {
-          setUserItems([]);
-          setUserHasMore(false);
-          setUserOffset(0);
-        }
-      }
-    } else {
-      setUserItems([]);
-      setUserHasMore(false);
-      setUserOffset(0);
-    }
-
-    return () => {
-      if (scrollRafId !== null) window.cancelAnimationFrame(scrollRafId);
-    };
-  }, [
-    articleKey,
-    detail?.kind,
-    detail?.questionId,
-    detail?.questionAnswerCount,
-    detail?.questionAnswersPage,
-    detail?.userProfile,
-    detail?.userInitialTab,
-    detail?.userInitialPage,
-    answerSort,
-  ]);
+  }, [detail?.questionId, detail?.kind, detail?.questionAnswerCount, detail?.questionAnswersPage, answerSort]);
 
   // Measure scrollability on resize or content change
   useEffect(() => {
@@ -468,22 +514,32 @@ export const ReaderPane: React.FC<Props> = ({
     return () => document.removeEventListener('mousedown', onPointerDown);
   }, [typoOpen, moreOpen]);
 
-  // Open find bar on Ctrl+F signal
+  // Open find bar on Ctrl+F signal (only for rich-HTML prose views)
   const prevFindSignal = useRef(findInPageSignal);
   useEffect(() => {
     if (findInPageSignal !== prevFindSignal.current) {
       prevFindSignal.current = findInPageSignal;
       if (detail) {
-        setFindOpen(true);
+        if (isCollectionLikePage) {
+          onToast('当前页面暂不支持页内查找');
+        } else {
+          setFindOpen(true);
+        }
       }
     }
-  }, [findInPageSignal, detail]);
+  }, [findInPageSignal, detail, isCollectionLikePage, onToast]);
 
   useEffect(() => {
     if (!findOpen || !findPresence.mounted) return;
     findInputRef.current?.focus();
     findInputRef.current?.select();
-  }, [findOpen, findPresence.mounted]);
+  }, [findOpen, findPresence.mounted, findInPageSignal]);
+
+  useEffect(() => {
+    if (lightboxSrc) {
+      lightboxRef.current?.focus();
+    }
+  }, [lightboxSrc]);
 
   // Apply in-page find highlights
   useEffect(() => {
@@ -522,6 +578,7 @@ export const ReaderPane: React.FC<Props> = ({
       if (!detail?.questionId) return [];
       const reqId = ++answersReqIdRef.current;
       setQuestionAnswersLoading(true);
+      setAnswersLoadError(null);
       try {
         const offset = append ? questionAnswersOffset : 0;
         const page = await window.zhihuApi.fetchQuestionAnswers(detail.questionId, offset, sort);
@@ -547,7 +604,9 @@ export const ReaderPane: React.FC<Props> = ({
         return merged;
       } catch (err) {
         if (reqId === answersReqIdRef.current) {
-          onToast(formatErrorMessage(err, '读取同问题回答列表失败'));
+          const msg = formatErrorMessage(err, '读取同问题回答列表失败');
+          setAnswersLoadError(msg);
+          onToast(msg);
         }
         return questionAnswers;
       } finally {
@@ -596,6 +655,7 @@ export const ReaderPane: React.FC<Props> = ({
           setLightboxSrc(src);
           setLightboxRotate(0);
           setLightboxScale(1);
+          setLightboxOffset({ x: 0, y: 0 });
         }
       }
     },
@@ -616,7 +676,7 @@ export const ReaderPane: React.FC<Props> = ({
         const merged = append
           ? [...userItems, ...page.items.filter((item) => !userItems.some((existing) => existing.key === item.key))]
           : page.items;
-        const nextOffset = offset + page.items.length;
+        const nextOffset = page.nextOffset ?? offset + page.items.length;
         userContentStore.set(`${token}:${tab}`, {
           items: merged,
           hasMore: page.hasMore,
@@ -687,7 +747,12 @@ export const ReaderPane: React.FC<Props> = ({
   // Escape for overlays + ArrowLeft/ArrowRight in zenMode for stepping answers
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || pendingDeleteCommentId || document.querySelector('[role="dialog"]')) {
+      if (
+        e.isComposing ||
+        e.keyCode === 229 ||
+        pendingDeleteCommentId ||
+        document.querySelector('[role="dialog"]:not([data-overlay="lightbox"])')
+      ) {
         return;
       }
       if (e.key === 'Escape') {
@@ -714,12 +779,15 @@ export const ReaderPane: React.FC<Props> = ({
       }
       if ((e.key === 'r' || e.key === 'R') && lightboxSrc) {
         e.preventDefault();
-        setLightboxRotate((r) => (r + 90) % 360);
+        setLightboxRotate((r) => r + 90);
         return;
       }
       if (zenMode && detail?.kind === 'answer' && hasMultipleAnswers && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
-        if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
+        const activeEl = document.activeElement as HTMLElement | null;
+        const activeTag = activeEl?.tagName;
+        if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT' || activeEl?.isContentEditable) return;
+        const scrollableAncestor = activeEl?.closest('pre, table');
+        if (scrollableAncestor && scrollableAncestor.scrollWidth > scrollableAncestor.clientWidth + 2) return;
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
           void stepQuestionAnswer(-1);
@@ -781,7 +849,9 @@ export const ReaderPane: React.FC<Props> = ({
   useEffect(() => {
     const sentinel = answersMoreSentinelRef.current;
     const scroller = scrollRef.current;
-    if (!isQuestionPage || !sentinel || !scroller || !questionAnswersHasMore || questionAnswersLoading) return;
+    if (!isQuestionPage || !sentinel || !scroller || !questionAnswersHasMore || questionAnswersLoading || answersLoadError) {
+      return;
+    }
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
@@ -792,7 +862,7 @@ export const ReaderPane: React.FC<Props> = ({
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [isQuestionPage, questionAnswersHasMore, questionAnswersLoading, answerSort, loadQuestionAnswers]);
+  }, [isQuestionPage, questionAnswersHasMore, questionAnswersLoading, answersLoadError, answerSort, loadQuestionAnswers]);
 
   // Auto-load more content on User Profile Page when scrolling near bottom
   useEffect(() => {
@@ -913,6 +983,9 @@ export const ReaderPane: React.FC<Props> = ({
       onToast('请先登录知乎账号', '登录知乎账号', onLogin);
       return;
     }
+    if (pendingLikeIdsRef.current.has(commentId)) return;
+    pendingLikeIdsRef.current.add(commentId);
+    const reqArticleKey = articleKeyRef.current;
     const nextLiked = !currentlyLiked;
     const delta = nextLiked ? 1 : -1;
     if (nextLiked) {
@@ -937,41 +1010,53 @@ export const ReaderPane: React.FC<Props> = ({
     try {
       await window.zhihuApi.likeComment(commentId, nextLiked);
     } catch (err) {
-      const rollbackItem = (item: CommentItem): CommentItem =>
-        item.id === commentId
-          ? { ...item, liked: currentlyLiked, likeCount: Math.max(0, item.likeCount - delta) }
-          : { ...item, childComments: item.childComments.map(rollbackItem) };
-      setComments((prev) => (prev ? { ...prev, items: prev.items.map(rollbackItem) } : prev));
-      if (parentId && expandedChildMap[parentId]) {
-        setExpandedChildMap((prev) => ({
-          ...prev,
-          [parentId]: { ...prev[parentId], items: prev[parentId].items.map(rollbackItem) },
-        }));
+      if (articleKeyRef.current === reqArticleKey) {
+        const rollbackItem = (item: CommentItem): CommentItem =>
+          item.id === commentId
+            ? { ...item, liked: currentlyLiked, likeCount: Math.max(0, item.likeCount - delta) }
+            : { ...item, childComments: item.childComments.map(rollbackItem) };
+        setComments((prev) => (prev ? { ...prev, items: prev.items.map(rollbackItem) } : prev));
+        if (parentId && expandedChildMap[parentId]) {
+          setExpandedChildMap((prev) => ({
+            ...prev,
+            [parentId]: { ...prev[parentId], items: prev[parentId].items.map(rollbackItem) },
+          }));
+        }
       }
       onToast(formatErrorMessage(err, '点赞评论失败，请稍后重试'));
+    } finally {
+      pendingLikeIdsRef.current.delete(commentId);
     }
   };
 
   const handleSubmitComment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!detail || !commentDraft.trim() || submittingComment) return;
+    const reqArticleKey = articleKey;
+    const draftSnapshot = commentDraft.trim();
+    const replySnapshot = replyTarget;
     setSubmittingComment(true);
     try {
       const created = await window.zhihuApi.submitComment(
         detail.kind,
         detail.id,
-        commentDraft.trim(),
-        replyTarget?.id
+        draftSnapshot,
+        replySnapshot?.id
       );
+      if (articleKeyRef.current !== reqArticleKey) {
+        if (reqArticleKey) commentDraftStore.delete(reqArticleKey);
+        onToast('评论已发布');
+        return;
+      }
       const enriched: CommentItem = {
         ...created,
         authorName: created.authorName || account.name || '我',
         authorAvatar: created.authorAvatar || account.avatarUrl,
-        replyToAuthor: created.replyToAuthor || replyTarget?.authorName,
+        replyToAuthor: created.replyToAuthor || replySnapshot?.authorName,
         createdTime: created.createdTime || Math.floor(Date.now() / 1000),
         isOwn: true,
       };
-      const targetRootId = replyTarget?.rootId;
+      const targetRootId = replySnapshot?.rootId;
       if (targetRootId) {
         setComments((prev) =>
           prev
@@ -997,15 +1082,13 @@ export const ReaderPane: React.FC<Props> = ({
               }
             : prev
         );
+      } else if (comments) {
+        setComments((prev) => (prev ? { ...prev, total: prev.total + 1, items: [enriched, ...prev.items] } : prev));
       } else {
-        setComments((prev) =>
-          prev
-            ? { ...prev, total: prev.total + 1, items: [enriched, ...prev.items] }
-            : { items: [enriched], total: detail.commentCount + 1, hasMore: false, nextUrl: null }
-        );
+        void loadComments();
       }
       onCommentCountDelta?.(1);
-      updateDraft('');
+      updateDraft('', null);
       setReplyTarget(null);
       setEmojiPickerOpen(false);
       onToast('评论已发布');
@@ -1019,9 +1102,14 @@ export const ReaderPane: React.FC<Props> = ({
   const confirmDeleteComment = async () => {
     const commentId = pendingDeleteCommentId;
     if (!commentId) return;
+    const reqArticleKey = articleKeyRef.current;
     setPendingDeleteCommentId(null);
     try {
       await window.zhihuApi.deleteComment(commentId);
+      if (articleKeyRef.current !== reqArticleKey) {
+        onToast('已删除评论');
+        return;
+      }
       setComments((prev) => {
         if (!prev) return prev;
         const nextItems = prev.items
@@ -1057,10 +1145,16 @@ export const ReaderPane: React.FC<Props> = ({
   };
 
   const handleExpandChildComments = async (rootCommentId: string, nextUrl?: string) => {
-    if (loadingChildId) return;
-    setLoadingChildId(rootCommentId);
+    if (loadingChildIds.has(rootCommentId)) return;
+    const reqArticleKey = articleKeyRef.current;
+    setLoadingChildIds((prev) => {
+      const next = new Set(prev);
+      next.add(rootCommentId);
+      return next;
+    });
     try {
       const page = await window.zhihuApi.fetchChildComments(rootCommentId, nextUrl);
+      if (articleKeyRef.current !== reqArticleKey) return;
       setExpandedChildMap((prev) => {
         const existing = prev[rootCommentId]?.items || [];
         const merged = nextUrl
@@ -1076,9 +1170,16 @@ export const ReaderPane: React.FC<Props> = ({
         };
       });
     } catch (err) {
-      onToast(formatErrorMessage(err, '展开更多回复失败'));
+      if (articleKeyRef.current === reqArticleKey) {
+        onToast(formatErrorMessage(err, '展开更多回复失败'));
+      }
     } finally {
-      setLoadingChildId(null);
+      setLoadingChildIds((prev) => {
+        if (!prev.has(rootCommentId)) return prev;
+        const next = new Set(prev);
+        next.delete(rootCommentId);
+        return next;
+      });
     }
   };
 
@@ -1109,13 +1210,14 @@ export const ReaderPane: React.FC<Props> = ({
   };
 
   const headerTitleText = detail?.title || pendingTarget?.title || '';
+  const showHeaderTitleGroup = Boolean(headerTitleText) && (!detail || showStickyTitle);
 
   const renderTopBar = () => (
     <header
-      className="app-drag flex h-10 shrink-0 items-center justify-between gap-2 border-b px-3 text-xs"
+      className="app-drag flex h-11 shrink-0 items-center justify-between gap-2 border-b pr-3 pl-4 text-xs"
       style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-paper)' }}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      <div className="flex min-w-0 flex-1 items-center gap-2">
         {onBack && (
           <button
             type="button"
@@ -1128,60 +1230,74 @@ export const ReaderPane: React.FC<Props> = ({
           </button>
         )}
 
-        {headerTitleText && (
-          <button
-            type="button"
-            data-no-press={!canOpenQuestionPage ? 'true' : undefined}
-            title={canOpenQuestionPage ? '点击进入问题详情页，查看全部回答' : headerTitleText}
-            onClick={() => {
-              if (canOpenQuestionPage) openQuestionDetailPage();
-            }}
-            className={`app-no-drag min-w-0 truncate text-left text-[13px] font-medium ${
-              canOpenQuestionPage ? 'hover:text-[var(--accent)]' : 'cursor-default'
-            }`}
-            style={{ color: detail ? 'var(--text-main)' : 'var(--text-muted)' }}
-          >
-            {headerTitleText}
-          </button>
-        )}
+        <div
+          aria-hidden={!showHeaderTitleGroup || undefined}
+          inert={!showHeaderTitleGroup || undefined}
+          className="flex min-w-0 items-center gap-2 transition-opacity duration-150"
+          style={{
+            opacity: showHeaderTitleGroup ? 1 : 0,
+            pointerEvents: showHeaderTitleGroup ? 'auto' : 'none',
+          }}
+        >
+          {headerTitleText && (
+            <button
+              type="button"
+              data-no-press={!canOpenQuestionPage ? 'true' : undefined}
+              title={canOpenQuestionPage ? '点击进入问题详情页，查看全部回答' : headerTitleText}
+              onClick={() => {
+                if (canOpenQuestionPage) openQuestionDetailPage();
+              }}
+              className={`app-no-drag min-w-0 truncate text-left text-[14px] font-semibold tracking-[-0.01em] ${
+                canOpenQuestionPage ? 'hover:text-[var(--accent)]' : 'cursor-default'
+              }`}
+              style={{ color: detail ? 'var(--text-main)' : 'var(--text-muted)' }}
+            >
+              {headerTitleText}
+            </button>
+          )}
 
-        {detail && isQuestionPage && (
-          <span
-            className="hidden h-5 shrink-0 items-center rounded-full px-2 text-[11px] font-medium sm:inline-flex"
-            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-          >
-            问题
-          </span>
-        )}
-
-        {detail && isUserPage && (
-          <span
-            className="hidden h-5 shrink-0 items-center rounded-full px-2 text-[11px] font-medium sm:inline-flex"
-            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-          >
-            用户主页
-          </span>
-        )}
-
-        {detail && canOpenQuestionPage && (
-          <button
-            type="button"
-            title="进入问题详情页，查看全部回答"
-            onClick={openQuestionDetailPage}
-            className="app-no-drag hidden h-6 shrink-0 items-center gap-1 rounded-full px-2 text-[11px] font-medium hover:opacity-90 sm:inline-flex"
-            style={{
-              background: 'var(--accent-soft)',
-              color: 'var(--accent)',
-            }}
-          >
-            <List className="h-3 w-3" />
-            <span>
-              {(detail.questionAnswerCount || questionAnswersTotal) > 1
-                ? `${formatCount(detail.questionAnswerCount || questionAnswersTotal)} 回答`
-                : '查看问题'}
+          {detail && isQuestionPage && (
+            <span
+              className="hidden h-5 shrink-0 items-center rounded-full border px-2 text-xs font-medium sm:inline-flex"
+              style={{
+                borderColor: 'var(--border-color)',
+                background: 'color-mix(in srgb, var(--bg-list) 65%, var(--bg-paper))',
+                color: 'var(--text-muted)',
+              }}
+            >
+              问题
             </span>
-          </button>
-        )}
+          )}
+
+          {detail && isUserPage && (
+            <span
+              className="hidden h-5 shrink-0 items-center rounded-full border px-2 text-xs font-medium sm:inline-flex"
+              style={{
+                borderColor: 'var(--border-color)',
+                background: 'color-mix(in srgb, var(--bg-list) 65%, var(--bg-paper))',
+                color: 'var(--text-muted)',
+              }}
+            >
+              用户主页
+            </span>
+          )}
+
+          {detail && canOpenQuestionPage && (
+            <button
+              type="button"
+              title="进入问题详情页，查看全部回答"
+              onClick={openQuestionDetailPage}
+              className="app-no-drag reader-topbar-chip hidden h-6 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium sm:inline-flex"
+            >
+              <List className="h-3 w-3" />
+              <span>
+                {(detail.questionAnswerCount || questionAnswersTotal) > 1
+                  ? `${formatCount(detail.questionAnswerCount || questionAnswersTotal)} 回答`
+                  : '查看问题'}
+              </span>
+            </button>
+          )}
+        </div>
 
         <div className="app-drag h-full min-w-[16px] flex-1" />
       </div>
@@ -1222,11 +1338,11 @@ export const ReaderPane: React.FC<Props> = ({
                       <span style={{ color: 'var(--text-muted)' }}>正文字号（标题等比联动）</span>
                       <div className="flex items-center gap-1">
                         <span className="font-mono font-semibold">{settings.fontSize}px</span>
-                        {Math.abs(settings.fontSize - 16) > 0.05 && (
+                        {Math.abs(settings.fontSize - DEFAULT_SETTINGS.fontSize) > 0.05 && (
                           <button
                             type="button"
-                            title="复位 16px"
-                            onClick={() => onUpdateSettings({ fontSize: 16 })}
+                            title={`复位 ${DEFAULT_SETTINGS.fontSize}px`}
+                            onClick={() => onUpdateSettings({ fontSize: DEFAULT_SETTINGS.fontSize })}
                             className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
                             style={{ color: 'var(--text-muted)' }}
                           >
@@ -1239,7 +1355,7 @@ export const ReaderPane: React.FC<Props> = ({
                       type="range"
                       min={13}
                       max={22}
-                      step={0.5}
+                      step={1}
                       value={settings.fontSize}
                       onChange={(e) => onUpdateSettings({ fontSize: Number(e.target.value) })}
                       className="w-full accent-[var(--accent)]"
@@ -1272,11 +1388,11 @@ export const ReaderPane: React.FC<Props> = ({
                       <span style={{ color: 'var(--text-muted)' }}>信息流字号</span>
                       <div className="flex items-center gap-1">
                         <span className="font-mono font-semibold">{settings.feedFontSize}px</span>
-                        {Math.abs(settings.feedFontSize - 13) > 0.05 && (
+                        {Math.abs(settings.feedFontSize - DEFAULT_SETTINGS.feedFontSize) > 0.05 && (
                           <button
                             type="button"
-                            title="复位 13px"
-                            onClick={() => onUpdateSettings({ feedFontSize: 13 })}
+                            title={`复位 ${DEFAULT_SETTINGS.feedFontSize}px`}
+                            onClick={() => onUpdateSettings({ feedFontSize: DEFAULT_SETTINGS.feedFontSize })}
                             className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
                             style={{ color: 'var(--text-muted)' }}
                           >
@@ -1289,7 +1405,7 @@ export const ReaderPane: React.FC<Props> = ({
                       type="range"
                       min={12}
                       max={16}
-                      step={0.5}
+                      step={1}
                       value={settings.feedFontSize}
                       onChange={(e) => onUpdateSettings({ feedFontSize: Number(e.target.value) })}
                       className="w-full accent-[var(--accent)]"
@@ -1302,11 +1418,11 @@ export const ReaderPane: React.FC<Props> = ({
                       <span style={{ color: 'var(--text-muted)' }}>评论字号</span>
                       <div className="flex items-center gap-1">
                         <span className="font-mono font-semibold">{settings.commentFontSize}px</span>
-                        {Math.abs(settings.commentFontSize - 14) > 0.05 && (
+                        {Math.abs(settings.commentFontSize - DEFAULT_SETTINGS.commentFontSize) > 0.05 && (
                           <button
                             type="button"
-                            title="复位 14px"
-                            onClick={() => onUpdateSettings({ commentFontSize: 14 })}
+                            title={`复位 ${DEFAULT_SETTINGS.commentFontSize}px`}
+                            onClick={() => onUpdateSettings({ commentFontSize: DEFAULT_SETTINGS.commentFontSize })}
                             className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
                             style={{ color: 'var(--text-muted)' }}
                           >
@@ -1317,9 +1433,9 @@ export const ReaderPane: React.FC<Props> = ({
                     </div>
                     <input
                       type="range"
-                      min={12.5}
+                      min={12}
                       max={18}
-                      step={0.5}
+                      step={1}
                       value={settings.commentFontSize}
                       onChange={(e) => onUpdateSettings({ commentFontSize: Number(e.target.value) })}
                       className="w-full accent-[var(--accent)]"
@@ -1523,22 +1639,24 @@ export const ReaderPane: React.FC<Props> = ({
                   inert={!moreOpen || undefined}
                   className="motion-popover popover-surface absolute top-full right-0 z-50 mt-1.5 w-48 rounded-xl p-1.5 text-xs"
                 >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMoreOpen(false);
-                      setFindOpen(true);
-                    }}
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-[var(--bg-hover)]"
-                  >
-                    <span className="flex items-center gap-2">
-                      <Search className="h-3.5 w-3.5" />
-                      页内查找
-                    </span>
-                    <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      Ctrl+F
-                    </span>
-                  </button>
+                  {!isCollectionLikePage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        setFindOpen(true);
+                      }}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-[var(--bg-hover)]"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Search className="h-3.5 w-3.5" />
+                        页内查找
+                      </span>
+                      <span className="font-mono text-xs" style={{ color: 'var(--text-muted)' }}>
+                        Ctrl+F
+                      </span>
+                    </button>
+                  )}
 
                   {canOpenQuestionPage && (
                     <button
@@ -1764,7 +1882,7 @@ export const ReaderPane: React.FC<Props> = ({
           </div>
           <div className="text-base font-semibold">选择左侧条目开始阅读</div>
           <p className="mt-1.5 max-w-xs text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            点击任意信息流卡片即刻展开正文，暖纸版心自动将行宽保持在舒适阅读比例。
+            支持护眼暖纸、清爽白、柔和灰与深色模式，可在顶栏 T Aa 随时切换。
           </p>
           <div
             className="mt-6 grid grid-cols-2 gap-x-6 gap-y-2 text-left text-xs"
@@ -1795,7 +1913,7 @@ export const ReaderPane: React.FC<Props> = ({
   const composerExpanded = composerFocused || Boolean(commentDraft.trim()) || Boolean(replyTarget) || emojiPickerOpen;
 
   const renderCommentCard = (c: CommentItem, isChild = false, rootId?: string) => {
-    const isAuthorBadge = c.isAuthor || c.authorName === detail.authorName;
+    const isAuthorBadge = Boolean(c.isAuthor);
     const expandedState = !isChild ? expandedChildMap[c.id] : undefined;
     const childList = expandedState ? expandedState.items : c.childComments;
     const canLoadMoreChildren = expandedState
@@ -1807,12 +1925,12 @@ export const ReaderPane: React.FC<Props> = ({
         key={c.id}
         className={
           isChild
-            ? 'comment-item border-t py-2.5 first:border-t-0'
-            : 'comment-item border-b py-4 first:pt-2 last:border-b-0'
+            ? 'comment-item py-1.5 first:pt-0.5 last:pb-0.5'
+            : 'comment-item border-b py-2.5 first:pt-1.5 last:border-b-0 last:pb-1'
         }
-        style={{ borderColor: 'var(--border-subtle)' }}
+        style={isChild ? undefined : { borderColor: 'var(--border-color)' }}
       >
-        <div className={`flex items-start ${isChild ? 'gap-2.5' : 'gap-3'}`}>
+        <div className={`flex items-start ${isChild ? 'gap-2' : 'gap-2.5'}`}>
           {c.authorUrlToken ? (
             <button
               type="button"
@@ -1827,13 +1945,13 @@ export const ReaderPane: React.FC<Props> = ({
                   alt=""
                   loading="lazy"
                   referrerPolicy="no-referrer"
-                  className={`${isChild ? 'h-[22px] w-[22px]' : 'h-8 w-8'} rounded-full object-cover`}
+                  className={`${isChild ? 'h-[18px] w-[18px]' : 'h-[26px] w-[26px]'} rounded-full object-cover`}
                   style={{ background: 'var(--bg-subtle)' }}
                 />
               ) : (
                 <div
                   className={`${
-                    isChild ? 'h-[22px] w-[22px] text-[10px]' : 'h-8 w-8 text-xs'
+                    isChild ? 'h-[18px] w-[18px] text-[10px]' : 'h-[26px] w-[26px] text-xs'
                   } flex items-center justify-center rounded-full font-semibold`}
                   style={{ background: 'var(--bg-subtle)', color: 'var(--text-main)' }}
                 >
@@ -1847,13 +1965,13 @@ export const ReaderPane: React.FC<Props> = ({
               alt=""
               loading="lazy"
               referrerPolicy="no-referrer"
-              className={`${isChild ? 'mt-0.5 h-[22px] w-[22px]' : 'mt-0.5 h-8 w-8'} shrink-0 rounded-full object-cover`}
+              className={`${isChild ? 'mt-0.5 h-[18px] w-[18px]' : 'mt-0.5 h-[26px] w-[26px]'} shrink-0 rounded-full object-cover`}
               style={{ background: 'var(--bg-subtle)' }}
             />
           ) : (
             <div
               className={`${
-                isChild ? 'mt-0.5 h-[22px] w-[22px] text-[10px]' : 'mt-0.5 h-8 w-8 text-xs'
+                isChild ? 'mt-0.5 h-[18px] w-[18px] text-[10px]' : 'mt-0.5 h-[26px] w-[26px] text-xs'
               } flex shrink-0 items-center justify-center rounded-full font-semibold`}
               style={{ background: 'var(--bg-subtle)', color: 'var(--text-main)' }}
             >
@@ -1862,7 +1980,7 @@ export const ReaderPane: React.FC<Props> = ({
           )}
 
           <div className="min-w-0 flex-1">
-            {/* Author & Reply Relationship Row */}
+            {/* Row 1: Author & Reply Target */}
             <div
               className={`flex flex-wrap items-center gap-1.5 ${
                 isChild ? 'comment-author-row-child' : 'comment-author-row'
@@ -1915,95 +2033,102 @@ export const ReaderPane: React.FC<Props> = ({
               )}
             </div>
 
-            {/* Comment Body */}
+            {/* Row 2: Comment Body */}
             <div
-              className={`zhihu-comment-html mt-1 ${isChild ? 'zhihu-comment-child' : ''}`}
+              className={`zhihu-comment-html mt-0.5 ${isChild ? 'zhihu-comment-child' : ''}`}
               onClick={handleRichHtmlClick}
-              dangerouslySetInnerHTML={{ __html: sanitizeZhihuHtml(c.contentHtml, 'comment') }}
+              dangerouslySetInnerHTML={{
+                __html: sanitizedCommentHtmlMap.get(`${c.id}:${c.contentHtml}`) ?? sanitizeZhihuHtml(c.contentHtml, 'comment'),
+              }}
             />
 
-            {/* Unified Bottom Meta & Action Row */}
+            {/* Row 3: Unified Left-aligned Meta & Action Row */}
             <div
-              className={`comment-meta-bar flex flex-wrap items-center justify-between gap-2 ${
-                isChild ? 'comment-meta-bar-child mt-1.5' : 'mt-2'
+              className={`comment-meta-bar mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 ${
+                isChild ? 'comment-meta-bar-child' : ''
               }`}
-              style={{ color: 'var(--text-faint)' }}
+              style={{ color: 'var(--text-muted)' }}
             >
-              <div className="flex items-center gap-1.5">
-                {c.createdTime && <span>{formatShortTime(c.createdTime)}</span>}
-                {c.createdTime && c.ipLocation && <span aria-hidden="true">·</span>}
-                {c.ipLocation && <span>IP 属地{c.ipLocation}</span>}
-              </div>
+              {(c.createdTime || c.ipLocation) && (
+                <span className="inline-flex items-center gap-1" style={{ color: 'var(--text-faint)' }}>
+                  {c.createdTime && <span>{formatShortTime(c.createdTime)}</span>}
+                  {c.createdTime && c.ipLocation && <span aria-hidden="true">·</span>}
+                  {c.ipLocation && <span>{c.ipLocation}</span>}
+                </span>
+              )}
 
-              <div className="flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  title={`回复 ${c.authorName}`}
-                  onClick={() => {
-                    if (!account.loggedIn) {
-                      onToast('登录后即可回复评论', '登录知乎账号', onLogin);
-                      return;
-                    }
-                    setReplyTarget({ id: c.id, authorName: c.authorName, rootId: rootId || c.id });
-                    setComposerFocused(true);
-                    window.requestAnimationFrame(() => {
-                      composerBoxRef.current?.scrollIntoView({
-                        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-                        block: 'nearest',
-                      });
-                      composerRef.current?.focus();
+              <button
+                type="button"
+                title={c.liked ? '取消点赞' : '赞同该评论'}
+                onClick={() => void handleToggleCommentLike(c.id, c.liked, rootId)}
+                className="comment-action-btn hover:bg-[var(--bg-hover)]"
+                style={{
+                  color: c.liked ? 'var(--accent)' : 'var(--text-muted)',
+                  background: c.liked ? 'var(--accent-soft)' : 'transparent',
+                }}
+              >
+                <ThumbsUp
+                  className={`h-[0.95em] w-[0.95em] ${c.liked ? 'fill-current' : ''} ${
+                    poppedCommentId === c.id ? 'vote-pop' : ''
+                  }`}
+                />
+                {c.likeCount > 0 && <span className="tabular-nums">{formatCount(c.likeCount)}</span>}
+              </button>
+
+              <button
+                type="button"
+                title={`回复 ${c.authorName}`}
+                onClick={() => {
+                  if (!account.loggedIn) {
+                    onToast('登录后即可回复评论', '登录知乎账号', onLogin);
+                    return;
+                  }
+                  const nextReply = { id: c.id, authorName: c.authorName, rootId: rootId || c.id };
+                  setReplyTarget(nextReply);
+                  updateDraft(commentDraft, nextReply);
+                  setComposerFocused(true);
+                  window.requestAnimationFrame(() => {
+                    composerBoxRef.current?.scrollIntoView({
+                      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+                      block: 'nearest',
                     });
-                  }}
-                  className="comment-secondary-action inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  <MessageCircle className="h-[1em] w-[1em]" />
-                  <span>回复</span>
-                </button>
+                    composerRef.current?.focus();
+                  });
+                }}
+                className="comment-action-btn comment-secondary-action hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+              >
+                <MessageCircle className="h-[0.95em] w-[0.95em]" />
+                <span>回复</span>
+              </button>
 
-                {c.isOwn && (
-                  <button
-                    type="button"
-                    title="删除评论"
-                    onClick={() => setPendingDeleteCommentId(c.id)}
-                    className="comment-secondary-action inline-flex items-center rounded-md p-1 hover:bg-[var(--bg-hover)]"
-                    style={{ color: 'var(--danger)' }}
-                  >
-                    <Trash2 className="h-[1em] w-[1em]" />
-                  </button>
-                )}
-
+              {c.isOwn && (
                 <button
                   type="button"
-                  title={c.liked ? '取消点赞' : '赞同该评论'}
-                  onClick={() => void handleToggleCommentLike(c.id, c.liked, rootId)}
-                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-                  style={{ color: c.liked ? 'var(--accent)' : 'var(--text-muted)' }}
+                  title="删除评论"
+                  onClick={() => setPendingDeleteCommentId(c.id)}
+                  className="comment-action-btn comment-secondary-action hover:bg-[var(--bg-hover)]"
+                  style={{ color: 'var(--danger)' }}
                 >
-                  <ThumbsUp
-                    className={`h-[1em] w-[1em] ${c.liked ? 'fill-current' : ''} ${
-                      poppedCommentId === c.id ? 'vote-pop' : ''
-                    }`}
-                  />
-                  {c.likeCount > 0 && <span className="tabular-nums">{formatCount(c.likeCount)}</span>}
+                  <Trash2 className="h-[0.95em] w-[0.95em]" />
                 </button>
-              </div>
+              )}
             </div>
 
-            {/* Secondary Reply Thread (soft tinted inset block) */}
+            {/* Secondary Reply Thread (clean left guide rail without horizontal dividers) */}
             {!isChild && childList.length > 0 && (
-              <div className="comment-thread-box mt-3 px-3.5 py-1">
+              <div className="comment-thread-box mt-1.5">
                 {childList.map((sub) => renderCommentCard(sub, true, c.id))}
                 {canLoadMoreChildren && (
-                  <div className="border-t pt-2 pb-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div className="pt-1 pb-0.5">
                     <button
                       type="button"
-                      disabled={loadingChildId === c.id}
+                      disabled={loadingChildIds.has(c.id)}
                       onClick={() => void handleExpandChildComments(c.id, expandedState?.nextUrl || undefined)}
                       className="comment-expand-btn inline-flex items-center gap-1 font-medium hover:underline"
                       style={{ color: 'var(--accent)' }}
                     >
-                      {loadingChildId === c.id
+                      <ChevronDown className="h-[1em] w-[1em]" />
+                      {loadingChildIds.has(c.id)
                         ? '正在展开回复...'
                         : expandedState
                           ? '继续展开更多回复'
@@ -2021,7 +2146,7 @@ export const ReaderPane: React.FC<Props> = ({
 
   return (
     <div
-      className="relative flex h-full flex-col"
+      className="reader-canvas relative flex h-full flex-col"
       style={
         {
           background: 'var(--bg-paper)',
@@ -2104,12 +2229,12 @@ export const ReaderPane: React.FC<Props> = ({
           const total = el.scrollHeight - el.clientHeight;
           setIsScrollable(total > 80);
           setScrollPct(total > 60 ? Math.min(100, Math.max(0, Math.round((el.scrollTop / total) * 100))) : 0);
+          setShowStickyTitle(el.scrollTop > 72);
         }}
         className="scroll-area flex-1 px-5 pt-6 pb-16 sm:px-7 sm:pt-7"
       >
         {isQuestionPage ? (
           <div
-            ref={proseRef}
             key={`${detail.kind}:${detail.id}`}
             className="article-enter mx-auto"
             style={{ maxWidth: `${settings.readerWidth}px` }}
@@ -2120,7 +2245,7 @@ export const ReaderPane: React.FC<Props> = ({
                 {detail.questionTopics.map((topic) => (
                   <span
                     key={topic}
-                    className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                    className="reader-meta-text rounded-full px-2.5 py-0.5 font-medium"
                     style={{ background: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
                   >
                     {topic}
@@ -2137,7 +2262,7 @@ export const ReaderPane: React.FC<Props> = ({
               (detail.questionVisitCount ?? 0) > 0 ||
               (questionAnswersTotal || detail.questionAnswerCount || 0) > 0) && (
               <div
-                className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums"
+                className="reader-meta-text mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums"
                 style={{ color: 'var(--text-faint)' }}
               >
                 {(detail.questionFollowerCount ?? 0) > 0 && (
@@ -2188,7 +2313,7 @@ export const ReaderPane: React.FC<Props> = ({
                       </div>
                       {!questionDescOpen && (
                         <p
-                          className="line-clamp-3 text-sm leading-relaxed"
+                          className="reader-sub-text line-clamp-3 leading-relaxed"
                           style={{ color: 'var(--text-muted)' }}
                         >
                           {plainText}
@@ -2197,11 +2322,11 @@ export const ReaderPane: React.FC<Props> = ({
                       <button
                         type="button"
                         onClick={() => setQuestionDescOpen((v) => !v)}
-                        className="mt-1.5 inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium hover:bg-[var(--bg-hover)]"
+                        className="reader-meta-text mt-1.5 inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium hover:bg-[var(--bg-hover)]"
                         style={{ color: 'var(--accent)' }}
                       >
                         <ChevronDown
-                          className="motion-chevron h-3.5 w-3.5"
+                          className="motion-chevron h-[1em] w-[1em]"
                           style={{ transform: questionDescOpen ? 'rotate(180deg)' : 'rotate(0deg)' }}
                         />
                         {questionDescOpen ? '收起问题描述' : '展开完整问题描述'}
@@ -2214,7 +2339,7 @@ export const ReaderPane: React.FC<Props> = ({
                         {
                           borderColor: 'var(--border-subtle)',
                           background: 'color-mix(in srgb, var(--bg-list) 65%, var(--bg-paper))',
-                          '--reader-font-size': `${Math.max(13.5, settings.fontSize - 1)}px`,
+                          '--reader-font-size': `${Math.max(13, settings.fontSize - 1)}px`,
                         } as React.CSSProperties
                       }
                       onClick={handleRichHtmlClick}
@@ -2231,13 +2356,13 @@ export const ReaderPane: React.FC<Props> = ({
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               <div className="flex items-baseline gap-2">
-                <span className="text-[14px] font-semibold">全部回答</span>
-                <span className="font-mono text-xs tabular-nums" style={{ color: 'var(--text-faint)' }}>
+                <span className="reader-sub-text font-semibold">全部回答</span>
+                <span className="reader-meta-text font-mono tabular-nums" style={{ color: 'var(--text-faint)' }}>
                   {formatCount(questionAnswersTotal || detail.questionAnswerCount || questionAnswers.length)}
                 </span>
               </div>
 
-              <div className="inline-flex rounded-lg p-0.5 text-xs" style={{ background: 'var(--bg-subtle)' }}>
+              <div className="reader-meta-text inline-flex rounded-lg p-0.5" style={{ background: 'var(--bg-subtle)' }}>
                 {(
                   [
                     { id: 'default', label: '默认排序' },
@@ -2252,6 +2377,9 @@ export const ReaderPane: React.FC<Props> = ({
                       setAnswerSort(s.id);
                       const cached = detail.questionId ? questionAnswersStore.get(`${detail.questionId}:${s.id}`) : null;
                       if (cached) {
+                        ++answersReqIdRef.current;
+                        setQuestionAnswersLoading(false);
+                        setAnswersLoadError(null);
                         setQuestionAnswers(cached.items);
                         setQuestionAnswersTotal(cached.total);
                         setQuestionAnswersHasMore(cached.hasMore);
@@ -2299,7 +2427,7 @@ export const ReaderPane: React.FC<Props> = ({
                   ))}
                 </div>
               ) : questionAnswers.length === 0 ? (
-                <div className="py-16 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                <div className="reader-meta-text py-16 text-center" style={{ color: 'var(--text-muted)' }}>
                   该问题下暂时还没有回答，可稍后刷新或在浏览器中查看
                 </div>
               ) : (
@@ -2401,7 +2529,7 @@ export const ReaderPane: React.FC<Props> = ({
                               )}
                               {isVisited && (
                                 <span
-                                  className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] leading-none"
+                                  className="reader-meta-text shrink-0 rounded-full px-2 py-0.5 leading-none"
                                   style={{ background: 'var(--bg-subtle)', color: 'var(--text-faint)' }}
                                 >
                                   已读
@@ -2417,27 +2545,43 @@ export const ReaderPane: React.FC<Props> = ({
                         </div>
                       </div>
 
-                      {ans.excerpt && (
-                        <div
-                          className="question-answer-excerpt mt-2.5 line-clamp-4"
-                          style={{ color: isVisited ? 'var(--text-muted)' : 'var(--text-main)' }}
-                        >
-                          {ans.excerpt}
-                        </div>
-                      )}
+                      {ans.excerpt && (() => {
+                        const cleaned = cleanQuestionExcerpt(ans.excerpt);
+                        if (!cleaned.text && cleaned.imageCount === 0) return null;
+                        return (
+                          <div className="mt-2.5 space-y-1.5">
+                            {cleaned.text && (
+                              <div
+                                className="question-answer-excerpt line-clamp-3"
+                                style={{ color: isVisited ? 'var(--text-muted)' : 'var(--text-main)' }}
+                              >
+                                {cleaned.text}
+                              </div>
+                            )}
+                            {cleaned.imageCount > 0 && (
+                              <span
+                                className="reader-meta-text inline-flex items-center rounded-md px-1.5 py-0.5"
+                                style={{ background: 'var(--bg-subtle)', color: 'var(--text-faint)' }}
+                              >
+                                含 {cleaned.imageCount} 图
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       <div
-                        className="mt-3 flex items-center justify-between gap-2 text-xs"
+                        className="reader-meta-text mt-3 flex items-center justify-between gap-2"
                         style={{ color: 'var(--text-faint)' }}
                       >
                         <div className="flex items-center gap-3.5">
                           <span className="inline-flex items-center gap-1 tabular-nums">
-                            <ThumbsUp className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            <ThumbsUp className="h-[1em] w-[1em]" strokeWidth={1.75} />
                             {formatCount(ans.voteupCount)}
                           </span>
                           {ans.commentCount > 0 && (
                             <span className="inline-flex items-center gap-1 tabular-nums">
-                              <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              <MessageSquare className="h-[1em] w-[1em]" strokeWidth={1.75} />
                               {formatCount(ans.commentCount)}
                             </span>
                           )}
@@ -2450,7 +2594,7 @@ export const ReaderPane: React.FC<Props> = ({
                           style={{ color: 'var(--accent)' }}
                         >
                           阅读全文
-                          <ChevronRight className="h-3.5 w-3.5" />
+                          <ChevronRight className="h-[1em] w-[1em]" />
                         </span>
                       </div>
                     </div>
@@ -2461,12 +2605,21 @@ export const ReaderPane: React.FC<Props> = ({
               {questionAnswersHasMore && (
                 <div
                   ref={answersMoreSentinelRef}
-                  className="py-5 text-center text-xs"
+                  className="reader-meta-text py-5 text-center"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  {questionAnswersLoading ? (
+                  {answersLoadError ? (
+                    <button
+                      type="button"
+                      onClick={() => void loadQuestionAnswers(answerSort, true)}
+                      className="rounded-lg border px-3.5 py-1.5 hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: 'var(--border-color)' }}
+                    >
+                      加载更多回答失败，点击重试
+                    </button>
+                  ) : questionAnswersLoading ? (
                     <span className="inline-flex items-center gap-1.5">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <Loader2 className="h-[1em] w-[1em] animate-spin" />
                       正在加载更多回答...
                     </span>
                   ) : (
@@ -2485,7 +2638,6 @@ export const ReaderPane: React.FC<Props> = ({
           </div>
         ) : isUserPage && detail.userProfile ? (
           <div
-            ref={proseRef}
             key={`${detail.kind}:${detail.id}`}
             className="article-enter mx-auto"
             style={{ maxWidth: `${settings.readerWidth}px` }}
@@ -2514,6 +2666,7 @@ export const ReaderPane: React.FC<Props> = ({
                           setLightboxSrc(profile.avatarUrl!);
                           setLightboxRotate(0);
                           setLightboxScale(1);
+                          setLightboxOffset({ x: 0, y: 0 });
                         }}
                         className="shrink-0 rounded-full hover:opacity-90"
                       >
@@ -2540,7 +2693,7 @@ export const ReaderPane: React.FC<Props> = ({
                         {profile.badges?.map((badge) => (
                           <span
                             key={badge}
-                            className="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                            className="reader-meta-text rounded-full px-2 py-0.5 font-medium"
                             style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                           >
                             {badge}
@@ -2549,14 +2702,14 @@ export const ReaderPane: React.FC<Props> = ({
                       </div>
 
                       {profile.headline && (
-                        <p className="mt-1 text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                        <p className="reader-sub-text mt-1 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
                           {profile.headline}
                         </p>
                       )}
 
                       {showDesc && (
                         <p
-                          className="mt-2 whitespace-pre-line text-xs leading-relaxed"
+                          className="reader-meta-text mt-2 whitespace-pre-line leading-relaxed"
                           style={{ color: 'var(--text-muted)' }}
                         >
                           {desc}
@@ -2564,7 +2717,7 @@ export const ReaderPane: React.FC<Props> = ({
                       )}
 
                       <div
-                        className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums"
+                        className="reader-meta-text mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums"
                         style={{ color: 'var(--text-faint)' }}
                       >
                         <span>
@@ -2597,7 +2750,7 @@ export const ReaderPane: React.FC<Props> = ({
                     className="mb-2 flex items-center justify-between gap-2 border-y py-2.5"
                     style={{ borderColor: 'var(--border-subtle)' }}
                   >
-                    <div className="inline-flex rounded-lg p-0.5 text-xs" style={{ background: 'var(--bg-subtle)' }}>
+                    <div className="reader-meta-text inline-flex rounded-lg p-0.5" style={{ background: 'var(--bg-subtle)' }}>
                       {tabItems.map((tab) => {
                         const active = userTab === tab.id;
                         return (
@@ -2610,6 +2763,8 @@ export const ReaderPane: React.FC<Props> = ({
                               userActiveTabStore.set(profile.urlToken, tab.id);
                               const cached = userContentStore.get(`${profile.urlToken}:${tab.id}`);
                               if (cached) {
+                                ++userReqIdRef.current;
+                                setUserLoading(false);
                                 setUserItems(cached.items);
                                 setUserHasMore(cached.hasMore);
                                 setUserOffset(cached.nextOffset);
@@ -2631,7 +2786,7 @@ export const ReaderPane: React.FC<Props> = ({
                             <span>{tab.label}</span>
                             {tab.count > 0 && (
                               <span
-                                className="font-mono text-[11px] tabular-nums"
+                                className="font-mono tabular-nums"
                                 style={{ color: active ? 'var(--text-muted)' : 'var(--text-faint)' }}
                               >
                                 {formatCount(tab.count)}
@@ -2662,7 +2817,7 @@ export const ReaderPane: React.FC<Props> = ({
                         ))}
                       </div>
                     ) : userLoadError && userItems.length === 0 ? (
-                      <div className="py-12 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                      <div className="reader-meta-text py-12 text-center" style={{ color: 'var(--text-muted)' }}>
                         <p className="mb-3">{userLoadError}</p>
                         <button
                           type="button"
@@ -2674,7 +2829,7 @@ export const ReaderPane: React.FC<Props> = ({
                         </button>
                       </div>
                     ) : userItems.length === 0 ? (
-                      <div className="py-16 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                      <div className="reader-meta-text py-16 text-center" style={{ color: 'var(--text-muted)' }}>
                         该用户暂时没有公开的{emptyLabel}
                       </div>
                     ) : (
@@ -2697,14 +2852,17 @@ export const ReaderPane: React.FC<Props> = ({
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-2">
                                   <div
-                                    className="line-clamp-2 text-[15px] leading-snug font-semibold"
-                                    style={{ color: isVisited ? 'var(--text-muted)' : 'var(--text-main)' }}
+                                    className="line-clamp-2 leading-snug font-semibold"
+                                    style={{
+                                      fontSize: 'var(--reader-font-size)',
+                                      color: isVisited ? 'var(--text-muted)' : 'var(--text-main)',
+                                    }}
                                   >
                                     {item.title}
                                   </div>
                                   {isVisited && (
                                     <span
-                                      className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] leading-none"
+                                      className="reader-meta-text shrink-0 rounded-full px-2 py-0.5 leading-none"
                                       style={{ background: 'var(--bg-subtle)', color: 'var(--text-faint)' }}
                                     >
                                       已读
@@ -2722,19 +2880,19 @@ export const ReaderPane: React.FC<Props> = ({
                                 )}
 
                                 <div
-                                  className="mt-2.5 flex items-center justify-between gap-2 text-xs"
+                                  className="reader-meta-text mt-2.5 flex items-center justify-between gap-2"
                                   style={{ color: 'var(--text-faint)' }}
                                 >
                                   <div className="flex items-center gap-3.5">
                                     {item.voteupCount > 0 && (
                                       <span className="inline-flex items-center gap-1 tabular-nums">
-                                        <ThumbsUp className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                        <ThumbsUp className="h-[1em] w-[1em]" strokeWidth={1.75} />
                                         {formatCount(item.voteupCount)}
                                       </span>
                                     )}
                                     {item.commentCount > 0 && (
                                       <span className="inline-flex items-center gap-1 tabular-nums">
-                                        <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                        <MessageSquare className="h-[1em] w-[1em]" strokeWidth={1.75} />
                                         {formatCount(item.commentCount)}
                                       </span>
                                     )}
@@ -2745,7 +2903,7 @@ export const ReaderPane: React.FC<Props> = ({
                                     style={{ color: 'var(--accent)' }}
                                   >
                                     阅读全文
-                                    <ChevronRight className="h-3.5 w-3.5" />
+                                    <ChevronRight className="h-[1em] w-[1em]" />
                                   </span>
                                 </div>
                               </div>
@@ -2769,12 +2927,12 @@ export const ReaderPane: React.FC<Props> = ({
                     {userHasMore && (
                       <div
                         ref={userMoreSentinelRef}
-                        className="py-5 text-center text-xs"
+                        className="reader-meta-text py-5 text-center"
                         style={{ color: 'var(--text-muted)' }}
                       >
                         {userLoading ? (
                           <span className="inline-flex items-center gap-1.5">
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <Loader2 className="h-[1em] w-[1em] animate-spin" />
                             正在加载更多{emptyLabel}...
                           </span>
                         ) : (
@@ -2801,7 +2959,7 @@ export const ReaderPane: React.FC<Props> = ({
           style={{ maxWidth: `${settings.readerWidth}px` }}
         >
           {canOpenQuestionPage ? (
-            <h1 className="reader-question-title mb-3">
+            <h1 className="reader-question-title mb-2.5">
               <button
                 type="button"
                 data-no-press="true"
@@ -2813,45 +2971,66 @@ export const ReaderPane: React.FC<Props> = ({
               </button>
             </h1>
           ) : (
-            <h1 className="reader-question-title mb-3">{detail.title}</h1>
+            <h1 className="reader-question-title mb-2.5">{detail.title}</h1>
           )}
 
-          {/* Expandable Question Description */}
-          {detail.questionDetailHtml && (
+          {/* Question Meta & Expandable Description */}
+          {(detail.questionDetailHtml || canOpenQuestionPage) && (
             <div className="mb-4">
-              <button
-                type="button"
-                onClick={() => setQuestionDescOpen((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                <ChevronDown
-                  className="motion-chevron h-3.5 w-3.5"
-                  style={{ transform: questionDescOpen ? 'rotate(180deg)' : 'rotate(0deg)' }}
-                />
-                {questionDescOpen ? '收起问题描述' : '展开问题描述'}
-              </button>
-              <div
-                className="motion-collapse"
-                data-open={String(questionDescOpen)}
-                aria-hidden={!questionDescOpen || undefined}
-                inert={!questionDescOpen || undefined}
-              >
-                <div className="motion-collapse-inner">
-                  <div
-                    className="zhihu-prose mt-2 rounded-xl border p-3.5 text-sm"
-                    style={
-                      {
-                        borderColor: 'var(--border-color)',
-                        background: 'var(--bg-list)',
-                        '--reader-font-size': `${Math.max(13, settings.fontSize - 1.5)}px`,
-                      } as React.CSSProperties
-                    }
-                    onClick={handleRichHtmlClick}
-                    dangerouslySetInnerHTML={{ __html: safeQuestionHtml }}
-                  />
-                </div>
+              <div className="reader-meta-text flex flex-wrap items-center gap-2">
+                {detail.questionDetailHtml && (
+                  <button
+                    type="button"
+                    onClick={() => setQuestionDescOpen((v) => !v)}
+                    className="-ml-2 inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-[var(--bg-hover)]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <ChevronDown
+                      className="motion-chevron h-[1em] w-[1em]"
+                      style={{ transform: questionDescOpen ? 'rotate(180deg)' : 'rotate(0deg)' }}
+                    />
+                    {questionDescOpen ? '收起问题描述' : '展开问题描述'}
+                  </button>
+                )}
+                {canOpenQuestionPage && (
+                  <button
+                    type="button"
+                    onClick={openQuestionDetailPage}
+                    className={`${detail.questionDetailHtml ? '' : '-ml-2 '}inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]`}
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <List className="h-[1em] w-[1em]" />
+                    <span>
+                      {(detail.questionAnswerCount || questionAnswersTotal) > 1
+                        ? `查看全部 ${formatCount(detail.questionAnswerCount || questionAnswersTotal)} 个回答`
+                        : '查看问题详情'}
+                    </span>
+                  </button>
+                )}
               </div>
+              {detail.questionDetailHtml && (
+                <div
+                  className="motion-collapse"
+                  data-open={String(questionDescOpen)}
+                  aria-hidden={!questionDescOpen || undefined}
+                  inert={!questionDescOpen || undefined}
+                >
+                  <div className="motion-collapse-inner">
+                    <div
+                      className="zhihu-prose mt-2 rounded-xl border p-3.5"
+                      style={
+                        {
+                          borderColor: 'var(--border-color)',
+                          background: 'color-mix(in srgb, var(--bg-list) 45%, var(--bg-paper))',
+                          '--reader-font-size': `${Math.max(13, settings.fontSize - 1.5)}px`,
+                        } as React.CSSProperties
+                      }
+                      onClick={handleRichHtmlClick}
+                      dangerouslySetInnerHTML={{ __html: safeQuestionHtml }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -2962,6 +3141,7 @@ export const ReaderPane: React.FC<Props> = ({
                   setLightboxSrc(src);
                   setLightboxRotate(0);
                   setLightboxScale(1);
+                  setLightboxOffset({ x: 0, y: 0 });
                 }
               }
             }}
@@ -2971,7 +3151,7 @@ export const ReaderPane: React.FC<Props> = ({
           {/* Article Footer Action Summary (deduplicated: Vote + Next Answer + Timestamp) */}
           <div
             ref={footerRef}
-            className="mt-9 flex flex-wrap items-center justify-between gap-3 border-t pt-5 text-xs"
+            className="reader-meta-text mt-9 flex flex-wrap items-center justify-between gap-3 border-t pt-5"
             style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
           >
             <div className="flex flex-wrap items-center gap-2">
@@ -2983,15 +3163,15 @@ export const ReaderPane: React.FC<Props> = ({
                       if (detail.voting !== 1 && account.loggedIn) setVotePopTick((n) => n + 1);
                       void onVote(detail.voting === 1 ? 'neutral' : 'up');
                     }}
-                    className="vote-segment-btn inline-flex h-8 min-w-[118px] items-center justify-center gap-1.5 px-3.5 font-semibold tabular-nums hover:opacity-90"
+                    className="vote-segment-btn inline-flex h-9 min-w-[118px] items-center justify-center gap-1.5 px-3.5 font-semibold tabular-nums hover:opacity-90"
                     style={{
-                      background: detail.voting === 1 ? 'var(--accent)' : 'var(--accent-soft)',
+                      background: detail.voting === 1 ? 'var(--accent-btn-bg, var(--accent))' : 'var(--accent-soft)',
                       color: detail.voting === 1 ? '#fff' : 'var(--accent)',
                     }}
                   >
                     <ThumbsUp
                       key={votePopTick > 0 ? votePopTick : undefined}
-                      className={`h-3.5 w-3.5 ${detail.voting === 1 ? 'fill-current' : ''} ${
+                      className={`h-[1em] w-[1em] ${detail.voting === 1 ? 'fill-current' : ''} ${
                         votePopTick > 0 && detail.voting === 1 ? 'vote-pop' : ''
                       }`}
                     />
@@ -3001,13 +3181,13 @@ export const ReaderPane: React.FC<Props> = ({
                     type="button"
                     title={detail.voting === -1 ? '取消反对' : '反对'}
                     onClick={() => void onVote(detail.voting === -1 ? 'neutral' : 'down')}
-                    className="vote-segment-btn ml-px inline-flex h-8 w-8 items-center justify-center hover:opacity-90"
+                    className="vote-segment-btn ml-px inline-flex h-9 w-9 items-center justify-center hover:opacity-90"
                     style={{
-                      background: detail.voting === -1 ? 'var(--accent)' : 'var(--accent-soft)',
+                      background: detail.voting === -1 ? 'var(--accent-btn-bg, var(--accent))' : 'var(--accent-soft)',
                       color: detail.voting === -1 ? '#fff' : 'var(--accent)',
                     }}
                   >
-                    <ThumbsDown className="h-3.5 w-3.5" />
+                    <ThumbsDown className="h-[1em] w-[1em]" />
                   </button>
                 </div>
               )}
@@ -3016,11 +3196,11 @@ export const ReaderPane: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={() => void stepQuestionAnswer(1)}
-                  className="inline-flex h-8 items-center gap-1 rounded-full border px-3 font-medium hover:bg-[var(--bg-hover)]"
+                  className="inline-flex h-9 items-center gap-1 rounded-full border px-3.5 font-medium hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: 'var(--border-color)', color: 'var(--text-main)' }}
                 >
                   下一篇回答
-                  <ChevronRight className="h-3.5 w-3.5" />
+                  <ChevronRight className="h-[1em] w-[1em]" />
                 </button>
               )}
             </div>
@@ -3046,7 +3226,7 @@ export const ReaderPane: React.FC<Props> = ({
               </div>
 
               {(comments ? comments.total : detail.commentCount) > 1 && (
-                <div className="inline-flex rounded-lg p-0.5 text-xs" style={{ background: 'var(--bg-subtle)' }}>
+                <div className="comment-meta-bar inline-flex rounded-lg p-0.5" style={{ background: 'var(--bg-subtle)' }}>
                   {(
                     [
                       { id: 'normal', label: '精选' },
@@ -3096,16 +3276,19 @@ export const ReaderPane: React.FC<Props> = ({
                 <form onSubmit={handleSubmitComment}>
                   {replyTarget && (
                     <div
-                      className="mb-2 flex items-center justify-between rounded-lg px-2.5 py-1 text-xs"
+                      className="comment-meta-bar mb-2 flex items-center justify-between rounded-lg px-2.5 py-1"
                       style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                     >
                       <span>正在回复 {replyTarget.authorName}</span>
                       <button
                         type="button"
-                        onClick={() => setReplyTarget(null)}
+                        onClick={() => {
+                          setReplyTarget(null);
+                          updateDraft(commentDraft, null);
+                        }}
                         className="rounded p-0.5 hover:opacity-80"
                       >
-                        <X className="h-3 w-3" />
+                        <X className="h-[1em] w-[1em]" />
                       </button>
                     </div>
                   )}
@@ -3117,6 +3300,13 @@ export const ReaderPane: React.FC<Props> = ({
                     onChange={(e) => updateDraft(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Escape' && replyTarget) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setReplyTarget(null);
+                        updateDraft(commentDraft, null);
+                        return;
+                      }
                       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                         void handleSubmitComment(e);
                       }
@@ -3143,27 +3333,27 @@ export const ReaderPane: React.FC<Props> = ({
                           type="button"
                           title={emojiPickerOpen ? '收起表情面板' : '插入知乎表情'}
                           onClick={() => setEmojiPickerOpen((v) => !v)}
-                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs hover:bg-[var(--bg-hover)]"
+                          className="comment-meta-bar inline-flex items-center gap-1 rounded-lg px-2 py-1 hover:bg-[var(--bg-hover)]"
                           style={{
                             background: emojiPickerOpen ? 'var(--accent-soft)' : 'transparent',
                             color: emojiPickerOpen ? 'var(--accent)' : 'var(--text-muted)',
                           }}
                         >
-                          <Smile className="h-3.5 w-3.5" />
+                          <Smile className="h-[1em] w-[1em]" />
                           <span>表情</span>
                         </button>
 
                         <div className="flex items-center gap-2.5">
-                          <span className="hidden text-[11px] sm:inline" style={{ color: 'var(--text-faint)' }}>
+                          <span className="comment-meta-bar hidden sm:inline" style={{ color: 'var(--text-faint)' }}>
                             Ctrl+Enter 发送
                           </span>
                           <button
                             type="submit"
                             disabled={!commentDraft.trim() || submittingComment}
-                            className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-xs font-medium text-white disabled:opacity-45"
-                            style={{ background: 'var(--accent)' }}
+                            className="comment-meta-bar inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 font-medium text-white disabled:opacity-45"
+                            style={{ background: 'var(--accent-btn-bg, var(--accent))' }}
                           >
-                            <Send className="h-3 w-3" />
+                            <Send className="h-[1em] w-[1em]" />
                             {submittingComment ? '发送中...' : '发布评论'}
                           </button>
                         </div>
@@ -3208,13 +3398,13 @@ export const ReaderPane: React.FC<Props> = ({
                   </div>
                 </form>
               ) : (
-                <div className="flex items-center justify-between gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
+                <div className="comment-meta-bar flex items-center justify-between gap-2" style={{ color: 'var(--text-muted)' }}>
                   <span>登录知乎账号后即可发表评论与点赞互动</span>
                   <button
                     type="button"
                     onClick={onLogin}
                     className="shrink-0 rounded-full px-3 py-1 font-medium text-white"
-                    style={{ background: 'var(--accent)' }}
+                    style={{ background: 'var(--accent-btn-bg, var(--accent))' }}
                   >
                     登录知乎账号
                   </button>
@@ -3223,7 +3413,7 @@ export const ReaderPane: React.FC<Props> = ({
             </div>
 
             {commentsLoadError && !comments && (
-              <div className="flex items-center justify-between rounded-xl border px-4 py-3 text-xs" style={{ borderColor: 'var(--border-color)' }}>
+              <div className="comment-meta-bar flex items-center justify-between rounded-xl border px-4 py-3" style={{ borderColor: 'var(--border-color)' }}>
                 <span style={{ color: 'var(--text-muted)' }}>{commentsLoadError}</span>
                 <button
                   type="button"
@@ -3258,7 +3448,7 @@ export const ReaderPane: React.FC<Props> = ({
             )}
 
             {!comments && !commentsLoading && !commentsLoadError && detail.commentCount === 0 && (
-              <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+              <div className="comment-meta-bar py-6 text-center" style={{ color: 'var(--text-muted)' }}>
                 暂无评论，写下第一条想法吧
               </div>
             )}
@@ -3266,7 +3456,7 @@ export const ReaderPane: React.FC<Props> = ({
             {comments && (
               <div>
                 {comments.items.length === 0 ? (
-                  <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                  <div className="comment-meta-bar py-6 text-center" style={{ color: 'var(--text-muted)' }}>
                     暂无评论，写下第一条想法吧
                   </div>
                 ) : (
@@ -3274,7 +3464,7 @@ export const ReaderPane: React.FC<Props> = ({
                 )}
 
                 {comments.hasMore && comments.nextUrl && (
-                  <div ref={commentsMoreSentinelRef} className="py-2 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                  <div ref={commentsMoreSentinelRef} className="comment-meta-bar py-2 text-center" style={{ color: 'var(--text-muted)' }}>
                     {commentsLoadError ? (
                       <button
                         type="button"
@@ -3286,7 +3476,7 @@ export const ReaderPane: React.FC<Props> = ({
                       </button>
                     ) : commentsLoading ? (
                       <span className="inline-flex items-center gap-1.5">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <Loader2 className="h-[1em] w-[1em] animate-spin" />
                         正在加载更多评论...
                       </span>
                     ) : null}
@@ -3307,7 +3497,7 @@ export const ReaderPane: React.FC<Props> = ({
         className="motion-floating-pill pointer-events-none absolute inset-x-0 bottom-5 z-20 flex justify-center"
       >
         <div
-          className={`tactile-pill inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs ${
+          className={`tactile-pill reader-meta-text inline-flex items-center gap-1 rounded-full px-2.5 py-1 ${
             showFloatingPill ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
           style={{ color: 'var(--text-muted)' }}
@@ -3319,15 +3509,15 @@ export const ReaderPane: React.FC<Props> = ({
                 if (detail.voting !== 1 && account.loggedIn) setVotePopTick((n) => n + 1);
                 void onVote(detail.voting === 1 ? 'neutral' : 'up');
               }}
-              className="inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-xs font-medium"
+              className="inline-flex min-h-7 items-center gap-1 rounded-full px-2.5 py-1 font-medium"
               style={{
-                background: detail.voting === 1 ? 'var(--accent)' : 'var(--accent-soft)',
+                background: detail.voting === 1 ? 'var(--accent-btn-bg, var(--accent))' : 'var(--accent-soft)',
                 color: detail.voting === 1 ? '#fff' : 'var(--accent)',
               }}
             >
               <ThumbsUp
                 key={votePopTick > 0 ? votePopTick : undefined}
-                className={`h-3 w-3 ${detail.voting === 1 ? 'fill-current' : ''} ${
+                className={`h-[1em] w-[1em] ${detail.voting === 1 ? 'fill-current' : ''} ${
                   votePopTick > 0 && detail.voting === 1 ? 'vote-pop' : ''
                 }`}
               />
@@ -3342,9 +3532,9 @@ export const ReaderPane: React.FC<Props> = ({
               type="button"
               title={settings.singleKeyShortcuts ? '跳至评论区 (C)' : '跳至评论区'}
               onClick={toggleJumpComments}
-              className="inline-flex h-6 items-center gap-1 rounded-full px-2.5 font-medium hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+              className="inline-flex min-h-7 items-center gap-1 rounded-full px-2.5 py-1 font-medium hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
             >
-              <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <MessageSquare className="h-[1em] w-[1em]" strokeWidth={1.75} />
               <span className="tabular-nums">{formatCount(detail.commentCount)}</span>
             </button>
           )}
@@ -3357,9 +3547,9 @@ export const ReaderPane: React.FC<Props> = ({
                   type="button"
                   title="上一篇同问题回答"
                   onClick={() => void stepQuestionAnswer(-1)}
-                  className="flex h-6 w-6 items-center justify-center rounded-full hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                  className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
                 >
-                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <ChevronLeft className="h-[1em] w-[1em]" />
                 </button>
               )}
               <button
@@ -3375,9 +3565,9 @@ export const ReaderPane: React.FC<Props> = ({
                   type="button"
                   title="下一篇同问题回答"
                   onClick={() => void stepQuestionAnswer(1)}
-                  className="flex h-6 w-6 items-center justify-center rounded-full hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                  className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
                 >
-                  <ChevronRight className="h-3.5 w-3.5" />
+                  <ChevronRight className="h-[1em] w-[1em]" />
                 </button>
               )}
             </>
@@ -3395,9 +3585,9 @@ export const ReaderPane: React.FC<Props> = ({
                     behavior: prefersReducedMotion() ? 'auto' : 'smooth',
                   })
                 }
-                className="inline-flex h-6 items-center gap-0.5 rounded-full px-2 font-mono text-[11px] tabular-nums hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                className="inline-flex min-h-7 items-center gap-0.5 rounded-full px-2 py-1 font-mono tabular-nums hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
               >
-                <ArrowUp className="h-3 w-3" />
+                <ArrowUp className="h-[1em] w-[1em]" />
                 {scrollPct}%
               </button>
             </>
@@ -3418,25 +3608,51 @@ export const ReaderPane: React.FC<Props> = ({
       {/* Image Lightbox */}
       {lightboxPresence.mounted && activeLightboxSrc && (
         <div
+          ref={lightboxRef}
+          role={lightboxSrc ? 'dialog' : undefined}
+          aria-modal={lightboxSrc ? 'true' : undefined}
+          tabIndex={-1}
           data-overlay={lightboxSrc ? 'lightbox' : undefined}
           data-motion={lightboxPresence.state}
           aria-hidden={!lightboxSrc || undefined}
           inert={!lightboxSrc || undefined}
-          className="motion-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/82 p-6"
-          onClick={() => setLightboxSrc(null)}
+          className="motion-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/82 p-6 outline-none"
+          onClick={() => {
+            setLightboxSrc(null);
+            setLightboxOffset({ x: 0, y: 0 });
+          }}
+          onMouseMove={(e) => {
+            if (!lightboxDragRef.current) return;
+            const dx = e.clientX - lightboxDragRef.current.startX;
+            const dy = e.clientY - lightboxDragRef.current.startY;
+            setLightboxOffset({
+              x: lightboxDragRef.current.baseX + dx,
+              y: lightboxDragRef.current.baseY + dy,
+            });
+          }}
+          onMouseUp={() => {
+            lightboxDragRef.current = null;
+          }}
+          onMouseLeave={() => {
+            lightboxDragRef.current = null;
+          }}
           onWheel={(e) => {
             e.stopPropagation();
-            const delta = e.deltaY < 0 ? 0.15 : -0.15;
-            setLightboxScale((s) => Math.min(3.5, Math.max(0.5, +(s + delta).toFixed(2))));
+            const delta = Math.max(-0.25, Math.min(0.25, -e.deltaY * 0.0015));
+            setLightboxScale((s) => {
+              const next = Math.min(3.5, Math.max(0.5, +(s + delta).toFixed(2)));
+              if (next <= 1.05) setLightboxOffset({ x: 0, y: 0 });
+              return next;
+            });
           }}
         >
-          <div className="absolute top-5 right-5 flex items-center gap-2">
+          <div className="absolute top-5 right-5 z-10 flex items-center gap-2">
             <button
               type="button"
               title="向右旋转 90° (R)"
               onClick={(e) => {
                 e.stopPropagation();
-                setLightboxRotate((r) => (r + 90) % 360);
+                setLightboxRotate((r) => r + 90);
               }}
               className="rounded-lg bg-white/15 p-2 text-white hover:bg-white/25"
             >
@@ -3445,7 +3661,10 @@ export const ReaderPane: React.FC<Props> = ({
             <button
               type="button"
               title="关闭大图 (Esc / 鼠标侧键)"
-              onClick={() => setLightboxSrc(null)}
+              onClick={() => {
+                setLightboxSrc(null);
+                setLightboxOffset({ x: 0, y: 0 });
+              }}
               className="rounded-lg bg-white/15 p-2 text-white hover:bg-white/25"
             >
               <X className="h-4 w-4" />
@@ -3454,19 +3673,37 @@ export const ReaderPane: React.FC<Props> = ({
           <img
             src={activeLightboxSrc}
             alt=""
+            draggable={false}
             data-motion={lightboxPresence.state}
             referrerPolicy="no-referrer"
             onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              if (lightboxScale <= 1.05) return;
+              e.preventDefault();
+              e.stopPropagation();
+              lightboxDragRef.current = {
+                startX: e.clientX,
+                startY: e.clientY,
+                baseX: lightboxOffset.x,
+                baseY: lightboxOffset.y,
+              };
+            }}
             onDoubleClick={(e) => {
               e.stopPropagation();
-              setLightboxScale((s) => (s > 1.05 ? 1 : 2));
+              setLightboxScale((s) => {
+                const next = s > 1.05 ? 1 : 2;
+                if (next === 1) setLightboxOffset({ x: 0, y: 0 });
+                return next;
+              });
             }}
-            className="lightbox-img max-h-[88vh] max-w-[90vw] rounded-lg object-contain"
+            className={`lightbox-img max-h-[88vh] max-w-[90vw] rounded-lg object-contain select-none ${
+              lightboxScale > 1.05 ? 'cursor-grab active:cursor-grabbing' : ''
+            }`}
             style={{
               transform:
                 lightboxPresence.state === 'closed'
-                  ? `rotate(${lightboxRotate}deg) scale(${+(lightboxScale * 0.96).toFixed(3)})`
-                  : `rotate(${lightboxRotate}deg) scale(${lightboxScale})`,
+                  ? `translate(${lightboxOffset.x}px, ${lightboxOffset.y}px) rotate(${lightboxRotate}deg) scale(${+(lightboxScale * 0.96).toFixed(3)})`
+                  : `translate(${lightboxOffset.x}px, ${lightboxOffset.y}px) rotate(${lightboxRotate}deg) scale(${lightboxScale})`,
               opacity: lightboxPresence.state === 'closed' ? 0 : 1,
             }}
           />

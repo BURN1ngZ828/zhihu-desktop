@@ -12,21 +12,23 @@
   --bg-hover: rgba(30, 27, 22, 0.048);
   --bg-active: rgba(15, 108, 214, 0.11);
   --text-main: #1b1e24;
-  --text-muted: #666c75;
-  --text-faint: #8c929c;
+  --text-muted: #5c626b;
+  --text-faint: #737984;
   --border-color: rgba(28, 25, 20, 0.085);
   --border-subtle: rgba(28, 25, 20, 0.055);
   --accent: #0f6cd6;
+  --accent-btn-bg: #0f6cd6;
   --accent-soft: rgba(15, 108, 214, 0.11);
   --accent-fg: #0b5bb8;
+  --hot-rank-top: #ea580c;
   --danger: #dc3e42;
 
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC",
     "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
   --feed-summary-size: 13px;
-  --feed-title-size: calc(var(--feed-summary-size) * 1.12);
-  --feed-meta-size: calc(var(--feed-summary-size) * 0.9);
+  --feed-title-size: calc(var(--feed-summary-size) + 2px);
+  --feed-meta-size: max(12px, calc(var(--feed-summary-size) - 1px));
 
   /* Unified Motion Tokens */
   --motion-instant: 90ms;
@@ -71,13 +73,15 @@
   --bg-hover: rgba(255, 255, 255, 0.055);
   --bg-active: rgba(59, 130, 246, 0.18);
   --text-main: #e6e9ef;
-  --text-muted: #939aa6;
-  --text-faint: #6c7380;
+  --text-muted: #a6adb9;
+  --text-faint: #848c9a;
   --border-color: rgba(255, 255, 255, 0.09);
   --border-subtle: rgba(255, 255, 255, 0.055);
   --accent: #3b82f6;
+  --accent-btn-bg: #2563eb;
   --accent-soft: rgba(59, 130, 246, 0.17);
   --accent-fg: #7cb3ff;
+  --hot-rank-top: #fb923c;
   --danger: #f87171;
 }
 
@@ -96,7 +100,14 @@
   box-sizing: border-box;
 }
 
-html,
+html {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-size: 16px;
+}
+
 body,
 #root {
   height: 100%;
@@ -112,9 +123,22 @@ body,
   user-select: none;
 }
 
+:focus {
+  outline: none;
+}
+
+:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+
 ::selection {
   background: rgba(15, 108, 214, 0.18);
   color: var(--text-main);
+}
+
+:root[data-theme="dark"] ::selection {
+  background: rgba(96, 165, 250, 0.28);
 }
 
 .app-drag {
@@ -187,9 +211,12 @@ body,
 }
 
 :root[data-theme="dark"] .tactile-list-active {
+  background-color: color-mix(in srgb, var(--bg-elevated) 92%, var(--accent));
   box-shadow:
-    inset 0 1px rgba(255, 255, 255, 0.06),
-    0 2px 6px rgba(0, 0, 0, 0.32);
+    inset 0 1px rgba(255, 255, 255, 0.08),
+    inset 2.5px 0 0 var(--accent),
+    0 0 0 1px rgba(255, 255, 255, 0.11),
+    0 2px 6px rgba(0, 0, 0, 0.36);
 }
 
 .tactile-pill {
@@ -532,13 +559,44 @@ body,
 }
 
 /* Reader Title & Rich Prose Typography */
+.reader-canvas {
+  --reader-sub-size: max(13px, calc(var(--reader-font-size, 16px) - 2px));
+  --reader-meta-size: max(12px, calc(var(--reader-font-size, 16px) - 3px));
+  --comment-sub-size: max(13px, calc(var(--comment-font-size, 14px) - 1px));
+  --comment-meta-size: max(12px, calc(var(--comment-font-size, 14px) - 2px));
+}
+
+.reader-sub-text {
+  font-size: var(--reader-sub-size);
+}
+
+.reader-meta-text {
+  font-size: var(--reader-meta-size);
+}
+
 .reader-question-title {
   font-family: var(--reading-font-family, var(--font-ui));
-  font-size: calc(var(--reader-font-size, 16px) * 1.44);
+  font-size: calc(var(--reader-font-size, 16px) + 6px);
   font-weight: 700;
-  line-height: 1.36;
-  letter-spacing: -0.015em;
+  line-height: 1.34;
+  letter-spacing: -0.02em;
   user-select: text;
+}
+
+.reader-topbar-chip {
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-list) 65%, var(--bg-paper));
+  color: var(--text-muted);
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
+}
+
+.reader-topbar-chip:hover {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-color));
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .zhihu-prose {
@@ -571,7 +629,7 @@ body,
 
 .zhihu-prose h1,
 .zhihu-prose h2 {
-  font-size: calc(var(--reader-font-size, 16px) * 1.24);
+  font-size: calc(var(--reader-font-size, 16px) + 3px);
 }
 
 .zhihu-prose h2 {
@@ -581,17 +639,27 @@ body,
 
 .zhihu-prose h3,
 .zhihu-prose h4 {
-  font-size: calc(var(--reader-font-size, 16px) * 1.1);
+  font-size: calc(var(--reader-font-size, 16px) + 1px);
 }
 
 .zhihu-prose blockquote {
-  margin: 1.15em 0;
-  padding: 0.68em 1.1em;
-  font-size: calc(var(--reader-font-size, 16px) * 0.95);
-  border-left: 2.5px solid color-mix(in srgb, var(--accent) 68%, transparent);
-  background: color-mix(in srgb, var(--text-main) 3.5%, transparent);
-  border-radius: 0 8px 8px 0;
-  color: var(--text-muted);
+  margin: 1.25em 0;
+  padding: 0.18em 0 0.18em 1.15em;
+  font-size: var(--reader-font-size, 16px);
+  line-height: var(--reader-line-height, 1.78);
+  border-left: 3px solid color-mix(in srgb, var(--text-main) 20%, transparent);
+  background: transparent;
+  border-radius: 0;
+  color: color-mix(in srgb, var(--text-main) 88%, var(--text-muted));
+}
+
+:root[data-theme="dark"] .zhihu-prose blockquote {
+  border-left-color: color-mix(in srgb, var(--text-main) 26%, transparent);
+  color: color-mix(in srgb, var(--text-main) 90%, var(--text-muted));
+}
+
+.zhihu-prose blockquote p {
+  margin: 0 0 0.85em;
 }
 
 .zhihu-prose blockquote p:last-child {
@@ -673,7 +741,7 @@ body,
   background: #191c24;
   color: #e2e7ef;
   overflow-x: auto;
-  font-size: calc(var(--reader-font-size, 16px) * 0.87);
+  font-size: max(12px, calc(var(--reader-font-size, 16px) - 2px));
   line-height: 1.6;
   font-family: var(--font-mono);
 }
@@ -734,23 +802,23 @@ body,
 
 .zhihu-prose figcaption {
   text-align: center;
-  font-size: clamp(11.5px, calc(var(--reader-font-size, 16px) * 0.78), 15px);
+  font-size: var(--reader-meta-size);
   color: var(--text-muted);
   margin-top: 0.45em;
 }
 
 .reader-author-name {
-  font-size: clamp(13.5px, calc(var(--reader-font-size, 16px) * 0.88), 18px);
+  font-size: var(--reader-sub-size);
 }
 
 .reader-author-meta {
-  font-size: clamp(12px, calc(var(--reader-font-size, 16px) * 0.78), 15px);
+  font-size: var(--reader-meta-size);
 }
 
 .question-answer-excerpt {
   font-family: var(--reading-font-family, var(--font-ui));
-  font-size: clamp(13.5px, calc(var(--reader-font-size, 16px) * 0.94), 19px);
-  line-height: 1.68;
+  font-size: var(--reader-sub-size);
+  line-height: 1.64;
   color: var(--text-main);
 }
 
@@ -813,55 +881,49 @@ body,
 }
 
 .comment-heading {
-  font-size: clamp(14px, calc(var(--comment-font-size, 14px) * 1.08), 19px);
+  font-size: var(--comment-sub-size);
 }
 
 .comment-composer-input {
   font-family: var(--comment-font-family, var(--font-ui));
   font-size: var(--comment-font-size, 14px);
-  line-height: 1.62;
+  line-height: 1.58;
 }
 
-.comment-author-row {
-  font-size: clamp(12.5px, calc(var(--comment-font-size, 14px) * 0.93), 17px);
-}
-
+.comment-author-row,
 .comment-author-row-child {
-  font-size: clamp(12px, calc(var(--comment-font-size, 14px) * 0.89), 16px);
+  font-size: var(--comment-sub-size);
+  line-height: 1.35;
 }
 
 .comment-reply-target {
-  font-size: clamp(11.5px, calc(var(--comment-font-size, 14px) * 0.86), 15.5px);
+  font-size: var(--comment-sub-size);
+  font-weight: 400;
 }
 
 .comment-badge {
-  font-size: clamp(10px, calc(var(--comment-font-size, 14px) * 0.72), 12.5px);
+  font-size: var(--comment-meta-size);
 }
 
-.comment-meta-bar {
-  font-size: clamp(11px, calc(var(--comment-font-size, 14px) * 0.82), 14.5px);
-}
-
-.comment-meta-bar-child {
-  font-size: clamp(10.5px, calc(var(--comment-font-size, 14px) * 0.78), 14px);
-}
-
+.comment-meta-bar,
+.comment-meta-bar-child,
 .comment-expand-btn {
-  font-size: clamp(12px, calc(var(--comment-font-size, 14px) * 0.86), 15.5px);
+  font-size: var(--comment-meta-size);
+  line-height: 1.4;
 }
 
 .zhihu-comment-html {
   user-select: text;
   font-family: var(--comment-font-family, var(--font-ui));
   font-size: var(--comment-font-size, 14px);
-  line-height: 1.66;
+  line-height: 1.58;
   color: var(--text-main);
   word-break: break-word;
 }
 
 .zhihu-comment-html.zhihu-comment-child {
-  font-size: max(12px, calc(var(--comment-font-size, 14px) - 0.5px));
-  line-height: 1.62;
+  font-size: var(--comment-font-size, 14px);
+  line-height: 1.56;
 }
 
 .zhihu-comment-html p {
@@ -873,24 +935,40 @@ body,
 }
 
 .comment-thread-box {
-  background: color-mix(in srgb, var(--bg-list) 74%, var(--bg-paper));
-  border-radius: 12px;
+  margin-top: 8px;
+  background: transparent;
+  border-left: 2px solid var(--border-color);
+  border-radius: 0;
+  padding-left: 12px;
 }
 
 :root[data-theme="dark"] .comment-thread-box {
-  background: color-mix(in srgb, var(--bg-list) 82%, var(--bg-paper));
+  background: transparent;
+  border-left-color: color-mix(in srgb, var(--text-main) 18%, transparent);
+}
+
+.comment-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  border-radius: 6px;
+  padding: 2px 6px;
+  transition:
+    color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
 }
 
 .comment-secondary-action {
-  opacity: 0.45;
+  opacity: 0.72;
   transition:
     opacity var(--motion-fast) var(--ease-out),
     color var(--motion-fast) var(--ease-out),
     background-color var(--motion-fast) var(--ease-out);
 }
 
-.comment-item:hover > div > div > .comment-meta-bar .comment-secondary-action,
-.comment-item:focus-within > div > div > .comment-meta-bar .comment-secondary-action {
+.comment-item:hover:not(:has(.comment-item:hover)) > div > div > .comment-meta-bar .comment-secondary-action,
+.comment-item:focus-within:not(:has(.comment-item:focus-within)) > div > div > .comment-meta-bar .comment-secondary-action {
   opacity: 1;
 }
 

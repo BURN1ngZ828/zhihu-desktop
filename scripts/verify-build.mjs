@@ -79,4 +79,31 @@ if (fs.existsSync(lockPath)) {
   }
 }
 
-console.log('[verify-build] All UX, motion, Pin sanitizer, IPC error hygiene, version sync, and zero-dependency guards passed');
+// 7. Check unified integer typography tokens & prevent regression to fractional comment clamp scales
+const styleSrc = fs.readFileSync(path.join(root, 'src/styles/index.css'), 'utf8');
+for (const token of ['--reader-sub-size:', '--reader-meta-size:', '--comment-sub-size:', '--comment-meta-size:']) {
+  if (!styleSrc.includes(token)) {
+    throw new Error(`[verify-build] Missing required typography token "${token}" in src/styles/index.css`);
+  }
+}
+if (/clamp\([^)]*--comment-font-size[^)]*\*\s*0\.(7|8|9)/.test(styleSrc)) {
+  throw new Error('[verify-build] Fractional comment font-size clamp() detected in src/styles/index.css; use --comment-sub-size / --comment-meta-size');
+}
+
+// 8. Security & root typography guards (v1.2.0+)
+if (!mainBundle.includes('will-navigate')) {
+  throw new Error('[verify-build] Missing will-navigate navigation guard in dist-electron/main.cjs');
+}
+if (!/sandbox\s*:\s*(!0|true)/.test(mainBundle)) {
+  throw new Error('[verify-build] Main BrowserWindow must enable sandbox: true in dist-electron/main.cjs');
+}
+const indexHtml = fs.readFileSync(path.join(root, 'dist', 'index.html'), 'utf8');
+if (!indexHtml.includes('Content-Security-Policy')) {
+  throw new Error('[verify-build] Missing Content-Security-Policy meta tag in dist/index.html');
+}
+const htmlRuleMatch = styleSrc.match(/\bhtml\s*\{[^}]*\}/);
+if (htmlRuleMatch && /font-size\s*:\s*13px/i.test(htmlRuleMatch[0])) {
+  throw new Error('[verify-build] Root html { font-size: 13px } regression detected in src/styles/index.css');
+}
+
+console.log('[verify-build] All UX, motion, Pin sanitizer, IPC error hygiene, version sync, typography, security, and zero-dependency guards passed');

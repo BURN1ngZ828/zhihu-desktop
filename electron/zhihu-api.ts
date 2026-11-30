@@ -89,6 +89,23 @@ function contentPlural(kind: ContentKind): string {
   }
 }
 
+function assertZhihuApiUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol === 'http:') parsed.protocol = 'https:';
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'www.zhihu.com' || !parsed.pathname.startsWith('/api/')) {
+    throw new Error('非法的知乎接口请求地址。');
+  }
+  return parsed.toString();
+}
+
+function assertNumericId(rawId: string, label = 'ID'): string {
+  const clean = String(rawId || '').trim();
+  if (!/^\d+$/.test(clean)) {
+    throw new Error(`无效的${label}格式。`);
+  }
+  return clean;
+}
+
 function mapRawComment(c: any): CommentItem {
   const rawIp = String(c.address_text || '').trim();
   const ipLocation = rawIp ? rawIp.replace(/^IP\s*属地\s*/i, '').trim() : undefined;
@@ -107,7 +124,7 @@ function mapRawComment(c: any): CommentItem {
     createdTime: Number(c.created_time || 0) || undefined,
     childCount: Number(c.child_comment_count || 0),
     childComments: Array.isArray(c.child_comments) ? c.child_comments.map(mapRawComment) : [],
-    isOwn: Boolean(c.can_delete || c.is_delete),
+    isOwn: Boolean(c.can_delete),
   };
 }
 
@@ -359,8 +376,12 @@ export class ZhihuClient {
         };
       }
       return { loggedIn: false };
-    } catch {
-      return { loggedIn: false };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/登录已过期|需要安全验证|401/.test(msg)) {
+        return { loggedIn: false };
+      }
+      return { loggedIn: false, networkError: true };
     }
   }
 
@@ -433,6 +454,8 @@ export class ZhihuClient {
   async logout(): Promise<AccountInfo> {
     const sess = this.getSession();
     await sess.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb'] });
+    this.feedDetailCache.clear();
+    this.questionMetaCache.clear();
     return { loggedIn: false };
   }
 
@@ -566,16 +589,16 @@ export class ZhihuClient {
   }
 
   async fetchHomeFeed(nextUrl?: string): Promise<FeedPage> {
-    const endpoint =
-      nextUrl ||
-      'https://www.zhihu.com/api/v3/feed/topstory/recommend?action=down&ad_interval=-10&after_id=0&desktop=true&page_number=1&limit=15';
+    const endpoint = nextUrl
+      ? assertZhihuApiUrl(nextUrl)
+      : 'https://www.zhihu.com/api/v3/feed/topstory/recommend?action=down&ad_interval=-10&after_id=0&desktop=true&page_number=1&limit=15';
     const data = await this.requestJson<{ data?: any[]; paging?: { next?: string; is_end?: boolean } }>(endpoint);
     const rawList = Array.isArray(data.data) ? data.data : [];
     const items: FeedItem[] = [];
     for (const row of rawList) {
       if (row?.type === 'feed_advert' || row?.ad_info) continue;
       const item = this.parseTargetToFeedItem(row?.target || row);
-      if (item && !this.storage.shouldFilter(item)) {
+      if (item && !this.storage.shouldFilter(item, { checkSeen: true })) {
         items.push(item);
       }
     }
@@ -588,7 +611,9 @@ export class ZhihuClient {
   }
 
   async fetchFollowFeed(nextUrl?: string): Promise<FeedPage> {
-    const endpoint = nextUrl || 'https://www.zhihu.com/api/v3/moments?limit=15&desktop=true';
+    const endpoint = nextUrl
+      ? assertZhihuApiUrl(nextUrl)
+      : 'https://www.zhihu.com/api/v3/moments?limit=15&desktop=true';
     const data = await this.requestJson<{ data?: any[]; paging?: { next?: string; is_end?: boolean } }>(endpoint);
     const items: FeedItem[] = [];
     for (const row of data.data || []) {
@@ -645,6 +670,7 @@ export class ZhihuClient {
       items,
       nextUrl: data.paging?.next || null,
       hasMore: !data.paging?.is_end && rows.length >= limit,
+      nextOffset: offset + rows.length,
     };
   }
 
@@ -707,6 +733,8 @@ export class ZhihuClient {
       this.recordDetailHistory(detail);
       return detail;
     }
+
+    id = assertNumericId(id, kind);
 
     if (kind === 'question') {
       const limit = 15;
@@ -999,12 +1027,13 @@ export class ZhihuClient {
     offset = 0,
     sortBy: 'default' | 'updated' = 'default'
   ): Promise<QuestionAnswersPage> {
+    const safeQuestionId = assertNumericId(questionId, '问题 ID');
     const limit = 15;
     const data = await this.requestJson<{
       data?: any[];
       paging?: { is_end?: boolean; totals?: number };
     }>(
-      `https://www.zhihu.com/api/v4/questions/${questionId}/answers?include=data[*].excerpt,content,voteup_count,comment_count,created_time,updated_time,relationship.voting,is_favorited,question.title,question.detail,question.answer_count,author.headline&limit=${limit}&offset=${offset}&sort_by=${sortBy}`
+      `https://www.zhihu.com/api/v4/questions/${safeQuestionId}/answers?include=data[*].excerpt,content,voteup_count,comment_count,created_time,updated_time,relationship.voting,is_favorited,question.title,question.detail,question.answer_count,author.headline&limit=${limit}&offset=${offset}&sort_by=${sortBy}`
     );
     const rows = Array.isArray(data.data) ? data.data : [];
     const total = Number(rows[0]?.question?.answer_count ?? data.paging?.totals ?? rows.length);
@@ -1012,11 +1041,11 @@ export class ZhihuClient {
       .filter((r) => r && r.id)
       .map((r) => {
         if (typeof r.content === 'string' && r.content.trim().length > 20) {
-          this.cacheFeedDetail(this.buildAnswerDetail(r, undefined, String(questionId), total || undefined));
+          this.cacheFeedDetail(this.buildAnswerDetail(r, undefined, safeQuestionId, total || undefined));
         }
         return {
           id: String(r.id),
-          questionId: String(r.question?.id || questionId),
+          questionId: String(r.question?.id || safeQuestionId),
           authorName: String(r.author?.name || '匿名用户'),
           authorUrlToken: normalizeUrlToken(r.author?.url_token),
           authorAvatar: normalizeImageUrl(r.author?.avatar_url),
@@ -1037,20 +1066,24 @@ export class ZhihuClient {
   }
 
   private recordDetailHistory(detail: ArticleDetail): void {
-    const fallbackExcerpt =
-      detail.kind === 'question'
-        ? detail.questionDetailHtml || detail.questionAnswersPage?.items?.[0]?.excerpt || ''
-        : detail.contentHtml;
-    this.storage.recordHistory({
-      key: `${detail.kind}:${detail.id}`,
-      kind: detail.kind,
-      id: detail.id,
-      questionId: detail.questionId,
-      title: detail.title,
-      summary: stripHtml(fallbackExcerpt).slice(0, 140),
-      authorName: detail.authorName,
-      url: detail.url,
-    });
+    try {
+      const fallbackExcerpt =
+        detail.kind === 'question'
+          ? detail.questionDetailHtml || detail.questionAnswersPage?.items?.[0]?.excerpt || ''
+          : detail.contentHtml;
+      this.storage.recordHistory({
+        key: `${detail.kind}:${detail.id}`,
+        kind: detail.kind,
+        id: detail.id,
+        questionId: detail.questionId,
+        title: detail.title,
+        summary: stripHtml(fallbackExcerpt).slice(0, 140),
+        authorName: detail.authorName,
+        url: detail.url,
+      });
+    } catch (err) {
+      console.warn('[history] Failed to record history:', err);
+    }
   }
 
   async fetchComments(
@@ -1059,10 +1092,11 @@ export class ZhihuClient {
     nextUrl?: string,
     order: 'normal' | 'reverse' = 'normal'
   ): Promise<CommentsPage> {
+    const safeId = assertNumericId(id, '内容 ID');
     const plural = contentPlural(kind);
-    const endpoint =
-      nextUrl ||
-      `https://www.zhihu.com/api/v4/${plural}/${id}/root_comments?order=${order}&limit=20&offset=0&status=open`;
+    const endpoint = nextUrl
+      ? assertZhihuApiUrl(nextUrl)
+      : `https://www.zhihu.com/api/v4/${plural}/${safeId}/root_comments?order=${order}&limit=20&offset=0&status=open`;
     const data = await this.requestJson<{
       data?: any[];
       common_counts?: number;
@@ -1078,8 +1112,10 @@ export class ZhihuClient {
   }
 
   async fetchChildComments(commentId: string, nextUrl?: string): Promise<CommentsPage> {
-    const endpoint =
-      nextUrl || `https://www.zhihu.com/api/v4/comments/${commentId}/child_comments?limit=20&offset=0`;
+    const safeCommentId = assertNumericId(commentId, '评论 ID');
+    const endpoint = nextUrl
+      ? assertZhihuApiUrl(nextUrl)
+      : `https://www.zhihu.com/api/v4/comments/${safeCommentId}/child_comments?limit=20&offset=0`;
     const data = await this.requestJson<{
       data?: any[];
       paging?: { next?: string; is_end?: boolean; totals?: number };
@@ -1093,8 +1129,9 @@ export class ZhihuClient {
   }
 
   async likeComment(commentId: string, like: boolean): Promise<{ liked: boolean }> {
+    const safeCommentId = assertNumericId(commentId, '评论 ID');
     await this.requestJson<Record<string, unknown>>(
-      `https://www.zhihu.com/api/v4/comments/${commentId}/actions/like`,
+      `https://www.zhihu.com/api/v4/comments/${safeCommentId}/actions/like`,
       {
         method: like ? 'POST' : 'DELETE',
       }
@@ -1108,12 +1145,13 @@ export class ZhihuClient {
     content: string,
     replyToCommentId?: string
   ): Promise<CommentItem> {
+    const safeId = assertNumericId(id, '内容 ID');
     const plural = contentPlural(kind);
     const payload: Record<string, unknown> = { content: content.trim() };
     if (replyToCommentId) {
-      payload.reply_comment_id = replyToCommentId;
+      payload.reply_comment_id = assertNumericId(replyToCommentId, '回复评论 ID');
     }
-    const resp = await this.requestJson<any>(`https://www.zhihu.com/api/v4/${plural}/${id}/comments`, {
+    const resp = await this.requestJson<any>(`https://www.zhihu.com/api/v4/${plural}/${safeId}/comments`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1122,7 +1160,8 @@ export class ZhihuClient {
   }
 
   async deleteComment(commentId: string): Promise<void> {
-    await this.requestJson<Record<string, unknown>>(`https://www.zhihu.com/api/v4/comments/${commentId}`, {
+    const safeCommentId = assertNumericId(commentId, '评论 ID');
+    await this.requestJson<Record<string, unknown>>(`https://www.zhihu.com/api/v4/comments/${safeCommentId}`, {
       method: 'DELETE',
     });
   }
@@ -1132,7 +1171,11 @@ export class ZhihuClient {
     id: string,
     action: 'up' | 'down' | 'neutral'
   ): Promise<{ voteupCount: number; voting: number }> {
-    const pathPart = kind === 'article' ? `articles/${id}/voters` : `answers/${id}/voters`;
+    if (kind !== 'answer' && kind !== 'article') {
+      throw new Error('仅支持对回答或专栏文章进行赞同/反对操作。');
+    }
+    const safeId = assertNumericId(id, '内容 ID');
+    const pathPart = kind === 'article' ? `articles/${safeId}/voters` : `answers/${safeId}/voters`;
     const body = kind === 'article' ? { voting: action === 'up' ? 1 : action === 'down' ? -1 : 0 } : { type: action };
     const resp = await this.requestJson<{ voteup_count?: number; voting?: number }>(
       `https://www.zhihu.com/api/v4/${pathPart}`,
@@ -1153,8 +1196,9 @@ export class ZhihuClient {
     const data = await this.requestJson<{ data?: any[]; paging?: { is_end?: boolean; next?: string } }>(
       `https://www.zhihu.com/api/v4/search_v3?t=general&q=${q}&correction=1&offset=${offset}&limit=20&show_all_topics=0`
     );
+    const rows = Array.isArray(data.data) ? data.data : [];
     const items: FeedItem[] = [];
-    for (const row of data.data || []) {
+    for (const row of rows) {
       const obj = row?.object;
       if (!obj) continue;
       const item = this.parseTargetToFeedItem(obj);
@@ -1163,15 +1207,16 @@ export class ZhihuClient {
     return {
       items,
       nextUrl: data.paging?.next || null,
-      hasMore: !data.paging?.is_end,
+      hasMore: !data.paging?.is_end && rows.length > 0,
     };
   }
 
   async fetchCollections(): Promise<CollectionItem[]> {
     const me = await this.getAccount();
     if (!me.loggedIn || !me.id) return [];
+    const safeMeId = assertNumericId(me.id, '用户 ID');
     const data = await this.requestJson<{ data?: any[] }>(
-      `https://www.zhihu.com/api/v4/members/${me.id}/collections?offset=0&limit=30&include=data[*].answer_count,follower_count,is_public,description`
+      `https://www.zhihu.com/api/v4/members/${safeMeId}/collections?offset=0&limit=30&include=data[*].answer_count,follower_count,is_public,description`
     );
     return (data.data || []).map((c) => ({
       id: String(c.id || ''),
@@ -1183,18 +1228,20 @@ export class ZhihuClient {
   }
 
   async fetchCollectionItems(collectionId: string, offset = 0): Promise<FeedPage> {
+    const safeColId = assertNumericId(collectionId, '收藏夹 ID');
     const data = await this.requestJson<{ data?: any[]; paging?: { is_end?: boolean; next?: string } }>(
-      `https://www.zhihu.com/api/v4/collections/${collectionId}/items?offset=${offset}&limit=20`
+      `https://www.zhihu.com/api/v4/collections/${safeColId}/items?offset=${offset}&limit=20`
     );
+    const rows = Array.isArray(data.data) ? data.data : [];
     const items: FeedItem[] = [];
-    for (const row of data.data || []) {
+    for (const row of rows) {
       const item = this.parseTargetToFeedItem(row?.content || row);
       if (item) items.push(item);
     }
     return {
       items,
       nextUrl: data.paging?.next || null,
-      hasMore: !data.paging?.is_end,
+      hasMore: !data.paging?.is_end && rows.length > 0,
     };
   }
 }

@@ -74,6 +74,7 @@ export interface ZhihuDesktopApi {
   fetchCollections: () => Promise<CollectionItem[]>;
   fetchCollectionItems: (id: string, offset?: number) => Promise<FeedPage>;
   // Local storage
+  getSettingsSync: () => UserSettings;
   getSettings: () => Promise<UserSettings>;
   updateSettings: (patch: Partial<UserSettings>) => Promise<UserSettings>;
   resetSettings: () => Promise<UserSettings>;
@@ -135,6 +136,7 @@ const api: ZhihuDesktopApi = {
   search: (query, offset) => ipcRenderer.invoke('zhihu:search', query, offset),
   fetchCollections: () => ipcRenderer.invoke('zhihu:fetchCollections'),
   fetchCollectionItems: (id, offset) => ipcRenderer.invoke('zhihu:fetchCollectionItems', id, offset),
+  getSettingsSync: () => ipcRenderer.sendSync('storage:getSettingsSync') as UserSettings,
   getSettings: () => ipcRenderer.invoke('storage:getSettings'),
   updateSettings: (patch) => ipcRenderer.invoke('storage:updateSettings', patch),
   resetSettings: () => ipcRenderer.invoke('storage:resetSettings'),
@@ -195,6 +197,7 @@ window.addEventListener(
   'wheel',
   (event) => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.deltaY === 0) return;
+    if ((event.target as Element | null)?.closest?.('[data-overlay="lightbox"]')) return;
     event.preventDefault();
     const now = Date.now();
     if (now - lastWheelZoomAt < 80) return;
@@ -203,3 +206,7 @@ window.addEventListener(
   },
   { passive: false }
 );
+
+// Prevent dropped files/links from navigating and replacing the Electron shell
+window.addEventListener('dragover', (event) => event.preventDefault());
+window.addEventListener('drop', (event) => event.preventDefault());

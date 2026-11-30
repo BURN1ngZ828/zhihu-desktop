@@ -9,7 +9,7 @@
 每个正式版本均附带 `SHA256SUMS.txt` 校验文件，安装前可在 PowerShell 中核对哈希值：
 
 ```powershell
-Get-FileHash .\Zhihu-Desktop-1.1.0-Setup.exe -Algorithm SHA256
+Get-FileHash .\Zhihu-Desktop-1.2.0-Setup.exe -Algorithm SHA256
 ```
 
 ### Windows SmartScreen 提示说明

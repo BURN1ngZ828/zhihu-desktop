@@ -17,6 +17,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 
 interface Props {
   open: boolean;
+  initialTab?: TabId;
   onClose: () => void;
   settings: UserSettings;
   onUpdateSettings: (patch: Partial<UserSettings>) => void;
@@ -35,6 +36,7 @@ type TabId = 'reading' | 'filter' | 'general';
 
 export const SettingsModal: React.FC<Props> = ({
   open,
+  initialTab,
   onClose,
   settings,
   onUpdateSettings,
@@ -48,7 +50,7 @@ export const SettingsModal: React.FC<Props> = ({
   onRemoveAuthor,
   onClearSeen,
 }) => {
-  const [tab, setTab] = useState<TabId>('reading');
+  const [tab, setTab] = useState<TabId>(initialTab || 'reading');
   const [newKw, setNewKw] = useState('');
   const [systemFonts, setSystemFonts] = useState<SystemFontItem[]>([]);
   const [fontsLoading, setFontsLoading] = useState(false);
@@ -61,6 +63,12 @@ export const SettingsModal: React.FC<Props> = ({
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
   const { mounted, state } = usePresence(open);
+
+  useEffect(() => {
+    if (open && initialTab) {
+      setTab(initialTab);
+    }
+  }, [open, initialTab]);
 
   useEffect(() => {
     if (open) {
@@ -102,6 +110,8 @@ export const SettingsModal: React.FC<Props> = ({
     >
       <div
         data-motion={state}
+        aria-hidden={Boolean(confirmAction) || undefined}
+        inert={Boolean(confirmAction) || undefined}
         className="motion-dialog popover-surface flex h-[580px] max-h-[90vh] w-[740px] max-w-full flex-col overflow-hidden rounded-2xl sm:flex-row"
         style={{ background: 'var(--bg-paper)' }}
       >
@@ -124,7 +134,7 @@ export const SettingsModal: React.FC<Props> = ({
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`rounded-xl px-3 py-1.5 text-left text-xs font-medium sm:mb-1 sm:py-2 ${
+                className={`rounded-xl px-3 py-1.5 text-left text-[13px] font-medium sm:mb-1 sm:py-2 ${
                   active ? 'tactile-list-active' : 'hover:bg-[var(--bg-hover)]'
                 }`}
                 style={{
@@ -138,7 +148,7 @@ export const SettingsModal: React.FC<Props> = ({
         </div>
 
         {/* Right body */}
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className="relative flex min-w-0 flex-1 flex-col">
           <div
             className="flex items-center justify-between border-b px-5 py-3"
             style={{ borderColor: 'var(--border-subtle)' }}
@@ -157,7 +167,7 @@ export const SettingsModal: React.FC<Props> = ({
             </button>
           </div>
 
-          <div key={tab} className="content-enter scroll-area flex-1 space-y-5 p-5 text-[13px]">
+          <div key={tab} className="content-enter scroll-area flex-1 space-y-5 px-5 pt-5 pb-7 text-[13px]">
             {tab === 'reading' && (
               <>
                 {/* Group 1: Appearance & Theme */}
@@ -190,20 +200,18 @@ export const SettingsModal: React.FC<Props> = ({
                 {/* Group 2: Fonts & Live Dual Preview */}
                 <SettingsGroup title="字体排版">
                   <div className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-medium">正文字体</span>
-                      <Segmented<FontPreset>
-                        value={settings.fontPreset}
-                        options={[
-                          { value: 'sans', label: '无衬线' },
-                          { value: 'serif', label: '思源宋体' },
-                          { value: 'wenkai', label: '霞鹜楷体' },
-                          { value: 'yahei', label: '微软雅黑' },
-                          { value: 'custom', label: '本机字体' },
-                        ]}
-                        onChange={(v) => onUpdateSettings({ fontPreset: v })}
-                      />
-                    </div>
+                    <div className="font-medium">正文字体</div>
+                    <Segmented<FontPreset>
+                      value={settings.fontPreset}
+                      options={[
+                        { value: 'sans', label: '无衬线' },
+                        { value: 'serif', label: '思源宋体' },
+                        { value: 'wenkai', label: '霞鹜楷体' },
+                        { value: 'yahei', label: '微软雅黑' },
+                        { value: 'custom', label: '本机字体' },
+                      ]}
+                      onChange={(v) => onUpdateSettings({ fontPreset: v })}
+                    />
 
                     {settings.fontPreset === 'custom' && (
                       <SystemFontPicker
@@ -216,21 +224,19 @@ export const SettingsModal: React.FC<Props> = ({
                   </div>
 
                   <div className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-medium">评论字体</span>
-                      <Segmented<CommentFontPreset>
-                        value={settings.commentFontPreset}
-                        options={[
-                          { value: 'sans', label: '清爽无衬线' },
-                          { value: 'follow', label: '跟随正文' },
-                          { value: 'serif', label: '思源宋体' },
-                          { value: 'wenkai', label: '霞鹜楷体' },
-                          { value: 'yahei', label: '微软雅黑' },
-                          { value: 'custom', label: '本机字体' },
-                        ]}
-                        onChange={(v) => onUpdateSettings({ commentFontPreset: v })}
-                      />
-                    </div>
+                    <div className="font-medium">评论字体</div>
+                    <Segmented<CommentFontPreset>
+                      value={settings.commentFontPreset}
+                      options={[
+                        { value: 'sans', label: '无衬线' },
+                        { value: 'follow', label: '跟随正文' },
+                        { value: 'serif', label: '思源宋体' },
+                        { value: 'wenkai', label: '霞鹜楷体' },
+                        { value: 'yahei', label: '微软雅黑' },
+                        { value: 'custom', label: '本机字体' },
+                      ]}
+                      onChange={(v) => onUpdateSettings({ commentFontPreset: v })}
+                    />
 
                     {settings.commentFontPreset === 'custom' && (
                       <SystemFontPicker
@@ -251,23 +257,23 @@ export const SettingsModal: React.FC<Props> = ({
                     }}
                   >
                     <div>
-                      <div className="mb-1 text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                      <div className="mb-1 text-xs" style={{ color: 'var(--text-faint)' }}>
                         正文预览
                       </div>
                       <div
                         style={{
                           fontFamily: resolveFontStack(settings.fontPreset, settings.customFontFamily),
-                          fontSize: `${Math.min(18, settings.fontSize)}px`,
+                          fontSize: `${settings.fontSize}px`,
                           lineHeight: settings.lineHeight,
                         }}
                       >
-                        暖纸阅读容器保持舒适的行宽与段间呼吸感（Typography 123）。
+                        舒适的行宽与段间呼吸感，支持中英文混排（Typography 123）。
                       </div>
                     </div>
 
                     <div className="border-t pt-2" style={{ borderColor: 'var(--border-subtle)' }}>
-                      <div className="mb-1 text-[11px]" style={{ color: 'var(--text-faint)' }}>
-                        评论预览（整条按比例联动）
+                      <div className="mb-1 text-xs" style={{ color: 'var(--text-faint)' }}>
+                        评论预览
                       </div>
                       <div
                         style={{
@@ -280,13 +286,13 @@ export const SettingsModal: React.FC<Props> = ({
                       >
                         <div
                           className="flex items-center gap-1.5 font-semibold"
-                          style={{ fontSize: `${Math.max(12.5, +(settings.commentFontSize * 0.93).toFixed(1))}px` }}
+                          style={{ fontSize: `${Math.max(13, settings.commentFontSize - 1)}px` }}
                         >
                           <span>知乎读者</span>
                           <span
                             className="rounded-full px-1.5 py-0.5 leading-none font-medium"
                             style={{
-                              fontSize: `${Math.max(10, +(settings.commentFontSize * 0.72).toFixed(1))}px`,
+                              fontSize: `${Math.max(12, settings.commentFontSize - 2)}px`,
                               background: 'var(--accent-soft)',
                               color: 'var(--accent)',
                             }}
@@ -295,22 +301,24 @@ export const SettingsModal: React.FC<Props> = ({
                           </span>
                         </div>
                         <div
-                          className="mt-1"
+                          className="mt-0.5"
                           style={{
                             fontSize: `${settings.commentFontSize}px`,
-                            lineHeight: 1.66,
+                            lineHeight: 1.58,
                           }}
                         >
-                          确实，正文用衬线体沉浸阅读，评论区整条按比例缩放会舒服很多。
+                          确实，正文用衬线体沉浸阅读，元信息随字号整像素联动后视觉很协调。
                         </div>
                         <div
-                          className="mt-1 flex items-center gap-2"
+                          className="mt-1 flex items-center gap-2.5"
                           style={{
-                            fontSize: `${Math.max(11, +(settings.commentFontSize * 0.82).toFixed(1))}px`,
-                            color: 'var(--text-faint)',
+                            fontSize: `${Math.max(12, settings.commentFontSize - 2)}px`,
+                            color: 'var(--text-muted)',
                           }}
                         >
-                          <span>3 分钟前 · IP 属地上海</span>
+                          <span style={{ color: 'var(--text-faint)' }}>3 分钟前 · 上海</span>
+                          <span>赞同 128</span>
+                          <span>回复</span>
                         </div>
                       </div>
                     </div>
@@ -331,6 +339,13 @@ export const SettingsModal: React.FC<Props> = ({
                     onChange={(v) => onUpdateSettings({ uiScale: v })}
                   />
 
+                  <ToggleRow
+                    label="启用 Ctrl + 滚轮整体缩放"
+                    desc="按住 Ctrl 滚动鼠标滚轮缩放整个界面（Ctrl+0 可一键复位）"
+                    checked={settings.ctrlWheelZoom}
+                    onChange={(v) => onUpdateSettings({ ctrlWheelZoom: v })}
+                  />
+
                   <SliderRow
                     label="正文字号"
                     valueText={`${settings.fontSize}px`}
@@ -338,7 +353,7 @@ export const SettingsModal: React.FC<Props> = ({
                     defaultValue={DEFAULT_SETTINGS.fontSize}
                     min={13}
                     max={22}
-                    step={0.5}
+                    step={1}
                     resetTitle={`复位 ${DEFAULT_SETTINGS.fontSize}px`}
                     onChange={(v) => onUpdateSettings({ fontSize: v })}
                   />
@@ -348,9 +363,9 @@ export const SettingsModal: React.FC<Props> = ({
                     valueText={`${settings.commentFontSize}px`}
                     value={settings.commentFontSize}
                     defaultValue={DEFAULT_SETTINGS.commentFontSize}
-                    min={12.5}
+                    min={12}
                     max={18}
-                    step={0.5}
+                    step={1}
                     resetTitle={`复位 ${DEFAULT_SETTINGS.commentFontSize}px`}
                     onChange={(v) => onUpdateSettings({ commentFontSize: v })}
                   />
@@ -362,7 +377,7 @@ export const SettingsModal: React.FC<Props> = ({
                     defaultValue={DEFAULT_SETTINGS.feedFontSize}
                     min={12}
                     max={16}
-                    step={0.5}
+                    step={1}
                     resetTitle={`复位 ${DEFAULT_SETTINGS.feedFontSize}px`}
                     onChange={(v) => onUpdateSettings({ feedFontSize: v })}
                   />
@@ -670,14 +685,14 @@ export const SettingsModal: React.FC<Props> = ({
                 <SettingsGroup title="桌面与数据">
                   <ToggleRow
                     label="关闭窗口时最小化到系统托盘"
-                    desc="隐藏到托盘可实现再次点击秒切回，右键托盘图标可彻底退出"
+                    desc="关闭后程序仍在托盘运行，右键托盘图标可退出"
                     checked={settings.minimizeToTray}
                     onChange={(v) => onUpdateSettings({ minimizeToTray: v })}
                   />
 
                   <ToggleRow
                     label="开机自动启动"
-                    desc="登录 Windows 时自动运行知乎桌面端"
+                    desc="登录 Windows 时自动运行知乎 Desktop"
                     checked={settings.launchOnStartup}
                     onChange={(v) => onUpdateSettings({ launchOnStartup: v })}
                   />
@@ -732,7 +747,9 @@ export const SettingsModal: React.FC<Props> = ({
                     <span>刷新当前列表</span>
                     <span className="text-right font-mono">Ctrl+R</span>
                     <span>界面缩放 / 复位</span>
-                    <span className="text-right font-mono">Ctrl+滚轮 / Ctrl+0</span>
+                    <span className="text-right font-mono">
+                      {settings.ctrlWheelZoom ? 'Ctrl+滚轮 / Ctrl+= / Ctrl+- / Ctrl+0' : 'Ctrl+= / Ctrl+- / Ctrl+0'}
+                    </span>
                     <span>下一条 / 上一条内容</span>
                     <span className="text-right font-mono">J / K</span>
                     <span>专注阅读 / 跳转评论</span>
@@ -745,11 +762,16 @@ export const SettingsModal: React.FC<Props> = ({
                 </div>
 
                 <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  知乎桌面端 v{__APP_VERSION__} · 开源免费
+                  知乎 Desktop v{__APP_VERSION__} · 开源免费
                 </div>
               </>
             )}
           </div>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-5"
+            style={{ background: 'linear-gradient(to top, var(--bg-paper), transparent)' }}
+          />
         </div>
       </div>
 
@@ -767,10 +789,7 @@ export const SettingsModal: React.FC<Props> = ({
 
 const SettingsGroup: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
   <section className="space-y-3.5 border-b pb-4 last:border-b-0 last:pb-0" style={{ borderColor: 'var(--border-subtle)' }}>
-    <h3
-      className="text-[11px] font-semibold tracking-wider uppercase"
-      style={{ color: 'var(--text-faint)' }}
-    >
+    <h3 className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
       {title}
     </h3>
     <div className="space-y-3.5">{children}</div>
@@ -866,7 +885,7 @@ const SystemFontPicker: React.FC<{
       </div>
 
       {value && (
-        <div className="mt-1.5 flex items-center justify-between px-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+        <div className="mt-1.5 flex items-center justify-between px-1 text-xs" style={{ color: 'var(--text-muted)' }}>
           <span className="truncate">当前已选：{value}</span>
           <span className="shrink-0 tabular-nums" style={{ color: 'var(--text-faint)' }}>
             共 {filtered.length} 款

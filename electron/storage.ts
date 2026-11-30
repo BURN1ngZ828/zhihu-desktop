@@ -41,16 +41,20 @@ function readJson<T>(filePath: string, fallback: T): T {
 function writeJsonAtomic(filePath: string, data: unknown): void {
   const tmp = `${filePath}.tmp-${process.pid}`;
   const text = JSON.stringify(data, null, 2);
-  fs.writeFileSync(tmp, text, 'utf8');
   try {
-    fs.renameSync(tmp, filePath);
-  } catch {
-    fs.writeFileSync(filePath, text, 'utf8');
+    fs.writeFileSync(tmp, text, 'utf8');
     try {
-      fs.unlinkSync(tmp);
+      fs.renameSync(tmp, filePath);
     } catch {
-      // ignore
+      fs.writeFileSync(filePath, text, 'utf8');
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup failure
+      }
     }
+  } catch (err) {
+    console.warn(`[storage] Failed to persist ${path.basename(filePath)}:`, err);
   }
 }
 
@@ -186,15 +190,26 @@ export class LocalStorage {
     return this.getFilterState();
   }
 
-  shouldFilter(item: {
-    title: string;
-    summary: string;
-    authorName: string;
-    voteupCount: number;
-    isVideo?: boolean;
-    isPaid?: boolean;
-  }): boolean {
+  isSeen(key: string): boolean {
+    return this.filters.seenKeys.includes(key);
+  }
+
+  shouldFilter(
+    item: {
+      key?: string;
+      title: string;
+      summary: string;
+      authorName: string;
+      voteupCount: number;
+      isVideo?: boolean;
+      isPaid?: boolean;
+    },
+    options?: { checkSeen?: boolean }
+  ): boolean {
     if (!this.settings.filterEnabled) return false;
+    if (options?.checkSeen && item.key && this.filters.seenKeys.includes(item.key)) {
+      return true;
+    }
     if (this.settings.filterHideVideo && item.isVideo) {
       return true;
     }

@@ -157,7 +157,7 @@ function createMainWindow(): BrowserWindow {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       spellcheck: false,
     },
   });
@@ -175,9 +175,9 @@ function createMainWindow(): BrowserWindow {
 
   let saveTimer: NodeJS.Timeout | null = null;
   const persistBounds = () => {
-    if (win.isDestroyed()) return;
+    if (win.isDestroyed() || win.isMinimized()) return;
     const maximized = win.isMaximized();
-    const b = maximized ? win.getNormalBounds() : win.getBounds();
+    const b = win.getNormalBounds();
     storage.saveWindowBounds({
       width: Math.max(840, b.width),
       height: Math.max(580, b.height),
@@ -215,6 +215,10 @@ function createMainWindow(): BrowserWindow {
     }
   });
 
+  win.on('session-end', () => {
+    isQuitting = true;
+  });
+
   win.on('app-command', (_e, cmd) => {
     if (cmd === 'browser-backward' && !win.isDestroyed()) {
       win.webContents.send('app:mouseBack');
@@ -224,6 +228,16 @@ function createMainWindow(): BrowserWindow {
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    const devOrigin = process.env.VITE_DEV_SERVER_URL?.trim();
+    if (devOrigin && targetUrl.startsWith(devOrigin)) return;
+    if (targetUrl.startsWith('file://') && targetUrl.includes('index.html')) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(targetUrl)) {
+      void shell.openExternal(targetUrl);
+    }
   });
 
   win.webContents.on('before-input-event', (event, input) => {
@@ -319,6 +333,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('window:close', () => mainWindow?.close());
   ipcMain.handle('window:isMaximized', () => mainWindow?.isMaximized() ?? false);
   ipcMain.on('app:wheelZoom', (event, action: string) => {
+    if (!storage.getSettings().ctrlWheelZoom) return;
     if (action === 'zoom-in' || action === 'zoom-out') {
       event.sender.send('app:shortcut', action);
     }
@@ -376,6 +391,9 @@ function registerIpcHandlers(): void {
     await shell.openPath(getDataDir());
   });
 
+  ipcMain.on('storage:getSettingsSync', (event) => {
+    event.returnValue = storage.getSettings();
+  });
   ipcMain.handle('storage:getSettings', () => storage.getSettings());
   ipcMain.handle('storage:updateSettings', (_e, patch: Partial<UserSettings>) => {
     const next = storage.updateSettings(patch);
@@ -406,6 +424,9 @@ if (!gotLock) {
   app.on('second-instance', () => showOrFocusMainWindow());
   app.whenReady().then(() => {
     app.setAppUserModelId('com.burn1ngz.zhihu-desktop');
+    if (app.isPackaged) {
+      Menu.setApplicationMenu(null);
+    }
     syncLaunchOnStartup(storage.getSettings().launchOnStartup);
     registerIpcHandlers();
     ensureTray();

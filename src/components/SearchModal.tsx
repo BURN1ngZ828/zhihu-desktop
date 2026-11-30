@@ -166,7 +166,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
             type="button"
             title="关闭搜索弹层 (Esc)"
             onClick={onClose}
-            className="rounded border px-1.5 py-0.5 font-mono text-[11px] hover:bg-[var(--bg-hover)]"
+            className="rounded border px-1.5 py-0.5 font-mono text-xs hover:bg-[var(--bg-hover)]"
             style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
           >
             Esc

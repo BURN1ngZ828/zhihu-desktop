@@ -18,6 +18,7 @@ export interface UserSettings {
   commentFontPreset: CommentFontPreset;
   commentCustomFontFamily: string;
   uiScale: number;
+  ctrlWheelZoom: boolean;
   fontSize: number;
   commentFontSize: number;
   feedFontSize: number;
@@ -48,6 +49,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   commentFontPreset: 'sans',
   commentCustomFontFamily: '',
   uiScale: 1,
+  ctrlWheelZoom: true,
   fontSize: 16,
   commentFontSize: 14,
   feedFontSize: 13,
@@ -77,6 +79,7 @@ export interface SystemFontItem {
 
 export interface AccountInfo {
   loggedIn: boolean;
+  networkError?: boolean;
   id?: string;
   urlToken?: string;
   name?: string;
@@ -125,6 +128,7 @@ export interface FeedItem {
 export interface FeedPage {
   items: FeedItem[];
   nextUrl?: string | null;
+  nextOffset?: number;
   hasMore: boolean;
 }
 

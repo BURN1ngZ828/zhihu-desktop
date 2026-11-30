@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   Clock,
@@ -78,13 +78,22 @@ function buildFallbackUrl(kind: ContentKind, id: string): string {
 }
 
 export default function App() {
-  const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
+  const [settings, setSettings] = useState<UserSettings>(() => {
+    const initial = window.zhihuApi.getSettingsSync();
+    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const dark = initial.themeMode === 'dark' || (initial.themeMode === 'system' && prefersDark);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    document.documentElement.dataset.paper = initial.paperTone;
+    document.documentElement.style.setProperty('--feed-summary-size', `${initial.feedFontSize}px`);
+    window.zhihuApi.setZoomFactor(initial.uiScale);
+    return initial;
+  });
   const [account, setAccount] = useState<AccountInfo>({ loggedIn: false });
   const [filterState, setFilterState] = useState<FilterState>({ keywords: [], blockedAuthors: [], seenCount: 0 });
   const [windowWidth, setWindowWidth] = useState<number>(() => window.innerWidth);
 
   const [section, setSection] = useState<NavSection>('home');
-  const [items, setItems] = useState<FeedItem[]>([]);
+  const [rawItems, setRawItems] = useState<FeedItem[]>([]);
   const [nextUrl, setNextUrl] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [listLoading, setListLoading] = useState(false);
@@ -111,6 +120,7 @@ export default function App() {
 
   const [zenMode, setZenMode] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'reading' | 'filter' | 'general'>('reading');
   const [clearHistoryConfirmOpen, setClearHistoryConfirmOpen] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
   const [commentJumpSignal, setCommentJumpSignal] = useState(0);
@@ -126,6 +136,7 @@ export default function App() {
 
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const toastDurationRef = useRef(2200);
   const toastPresence = usePresence(Boolean(toast));
   const lastToastRef = useRef<ToastState | null>(null);
   if (toast) lastToastRef.current = toast;
@@ -139,10 +150,25 @@ export default function App() {
   }, []);
 
   const showToast = useCallback((msg: string, actionLabel?: string, onAction?: () => void) => {
+    const duration = actionLabel ? 4200 : 2200;
+    toastDurationRef.current = duration;
     setToast({ message: msg, actionLabel, onAction });
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), actionLabel ? 4200 : 2200);
+    toastTimer.current = window.setTimeout(() => setToast(null), duration);
   }, []);
+
+  const pauseToastTimer = useCallback(() => {
+    if (toastTimer.current) {
+      window.clearTimeout(toastTimer.current);
+      toastTimer.current = null;
+    }
+  }, []);
+
+  const resumeToastTimer = useCallback(() => {
+    if (!toast) return;
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), toastDurationRef.current);
+  }, [toast]);
 
   // Responsive viewport listener: auto-collapse into single-column below 760px
   useEffect(() => {
@@ -178,10 +204,32 @@ export default function App() {
   const settingsFlushTimerRef = useRef<number | null>(null);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  const filterStateRef = useRef(filterState);
-  filterStateRef.current = filterState;
-  const feedContextRef = useRef({ section, isSearchMode });
-  feedContextRef.current = { section, isSearchMode };
+
+  const items = useMemo(() => {
+    if (isSearchMode || section !== 'home' || !settings.filterEnabled) return rawItems;
+    const kwLowers = filterState.keywords.map((k) => k.toLowerCase());
+    return rawItems.filter((item) => {
+      if (settings.filterHideVideo && item.isVideo) return false;
+      if (settings.filterHidePaid && item.isPaid) return false;
+      if (settings.filterMinVotes > 0 && item.voteupCount < settings.filterMinVotes) return false;
+      if (filterState.blockedAuthors.includes(item.authorName)) return false;
+      if (kwLowers.length > 0) {
+        const hay = `${item.title} ${item.summary}`.toLowerCase();
+        if (kwLowers.some((kw) => hay.includes(kw))) return false;
+      }
+      return true;
+    });
+  }, [
+    rawItems,
+    isSearchMode,
+    section,
+    settings.filterEnabled,
+    settings.filterHideVideo,
+    settings.filterHidePaid,
+    settings.filterMinVotes,
+    filterState.keywords,
+    filterState.blockedAuthors,
+  ]);
 
   const flushPendingSettings = useCallback(async () => {
     if (settingsFlushTimerRef.current !== null) {
@@ -192,7 +240,6 @@ export default function App() {
     if (Object.keys(patch).length === 0) return;
     pendingSettingsPatchRef.current = {};
     const next = await window.zhihuApi.updateSettings(patch);
-    // Only sync back if no newer edits arrived while IPC was in flight
     if (Object.keys(pendingSettingsPatchRef.current).length === 0) {
       setSettings(next);
     }
@@ -229,29 +276,6 @@ export default function App() {
       settingsRef.current = merged;
       setSettings(merged);
 
-      // Apply stricter filter rules immediately to the currently displayed home feed
-      if (
-        !feedContextRef.current.isSearchMode &&
-        feedContextRef.current.section === 'home' &&
-        merged.filterEnabled &&
-        ('filterEnabled' in patch ||
-          'filterMinVotes' in patch ||
-          'filterHideVideo' in patch ||
-          'filterHidePaid' in patch)
-      ) {
-        const fs = filterStateRef.current;
-        setItems((cur) =>
-          cur.filter((item) => {
-            if (merged.filterHideVideo && item.isVideo) return false;
-            if (merged.filterHidePaid && item.isPaid) return false;
-            if (merged.filterMinVotes > 0 && item.voteupCount < merged.filterMinVotes) return false;
-            if (fs.blockedAuthors.includes(item.authorName)) return false;
-            const hay = `${item.title} ${item.summary}`.toLowerCase();
-            return !fs.keywords.some((kw) => hay.includes(kw.toLowerCase()));
-          })
-        );
-      }
-
       pendingSettingsPatchRef.current = { ...pendingSettingsPatchRef.current, ...patch };
       if (isSliderOnly) {
         if (settingsFlushTimerRef.current !== null) window.clearTimeout(settingsFlushTimerRef.current);
@@ -275,7 +299,9 @@ export default function App() {
     try {
       const page = await window.zhihuApi.fetchCollectionItems(colId, offset);
       if (reqId !== listReqIdRef.current) return;
-      setItems((prev) => (offset > 0 ? [...prev, ...page.items] : page.items));
+      setRawItems((prev) =>
+        offset > 0 ? [...prev, ...page.items.filter((it) => !prev.some((p) => p.key === it.key))] : page.items
+      );
       setHasMore(page.hasMore);
       setCollectionOffset(offset + 20);
       setNextUrl(page.nextUrl || null);
@@ -310,7 +336,7 @@ export default function App() {
           if (append && activeCollectionId) {
             const page = await window.zhihuApi.fetchCollectionItems(activeCollectionId, collectionOffset);
             if (reqId !== listReqIdRef.current) return;
-            setItems((prev) => [...prev, ...page.items]);
+            setRawItems((prev) => [...prev, ...page.items.filter((it) => !prev.some((p) => p.key === it.key))]);
             setHasMore(page.hasMore);
             setCollectionOffset((o) => o + 20);
             setNextUrl(page.nextUrl || null);
@@ -327,12 +353,12 @@ export default function App() {
           if (colId) {
             const page = await window.zhihuApi.fetchCollectionItems(colId, 0);
             if (reqId !== listReqIdRef.current) return;
-            setItems(page.items);
+            setRawItems(page.items);
             setHasMore(page.hasMore);
             setCollectionOffset(20);
             setNextUrl(page.nextUrl || null);
           } else {
-            setItems([]);
+            setRawItems([]);
             setHasMore(false);
             setCollectionOffset(0);
           }
@@ -347,7 +373,9 @@ export default function App() {
               : await window.zhihuApi.fetchHotList();
 
         if (reqId !== listReqIdRef.current) return;
-        setItems((prev) => (append ? [...prev, ...page.items] : page.items));
+        setRawItems((prev) =>
+          append ? [...prev, ...page.items.filter((it) => !prev.some((p) => p.key === it.key))] : page.items
+        );
         setNextUrl(page.nextUrl || null);
         setHasMore(page.hasMore);
       } catch (err) {
@@ -374,7 +402,9 @@ export default function App() {
     try {
       const page = await window.zhihuApi.search(q, appendOffset);
       if (reqId !== listReqIdRef.current) return;
-      setItems((prev) => (appendOffset > 0 ? [...prev, ...page.items] : page.items));
+      setRawItems((prev) =>
+        appendOffset > 0 ? [...prev, ...page.items.filter((it) => !prev.some((p) => p.key === it.key))] : page.items
+      );
       setHasMore(page.hasMore);
       setSearchOffset(appendOffset + 20);
       setNextUrl(page.nextUrl || null);
@@ -587,6 +617,9 @@ export default function App() {
       if (!alive) return;
       setSettings(s);
       setAccount(acc);
+      if (acc.networkError) {
+        showToast('账号状态校验失败，当前网络可能异常');
+      }
       setFilterState(fs);
       setIsMaximized(max);
       setHistoryList(hist);
@@ -598,27 +631,23 @@ export default function App() {
 
     const offWin = window.zhihuApi.onWindowStateChange((st) => setIsMaximized(st.isMaximized));
     const offShortcut = window.zhihuApi.onShortcut((action) => {
-      if (action === 'open-settings') setSettingsOpen(true);
-      else if (action === 'open-search') setSearchModalOpen(true);
+      if (action === 'open-settings') {
+        setSettingsInitialTab('reading');
+        setSettingsOpen(true);
+      } else if (action === 'open-search') setSearchModalOpen(true);
       else if (action === 'find-in-page') shortcutHandlersRef.current.onFindInPage();
       else if (action === 'refresh') shortcutHandlersRef.current.onRefresh();
       else if (action === 'zoom-reset') {
         void updateSettings({ uiScale: 1 });
         showToast('已重置缩放至 100%');
       } else if (action === 'zoom-in') {
-        setSettings((cur) => {
-          const next = Math.min(1.35, +(cur.uiScale + 0.05).toFixed(2));
-          void window.zhihuApi.updateSettings({ uiScale: next });
-          showToast(`界面缩放 ${Math.round(next * 100)}%`);
-          return { ...cur, uiScale: next };
-        });
+        const next = Math.min(1.35, +(settingsRef.current.uiScale + 0.05).toFixed(2));
+        void updateSettings({ uiScale: next });
+        showToast(`界面缩放 ${Math.round(next * 100)}%`);
       } else if (action === 'zoom-out') {
-        setSettings((cur) => {
-          const next = Math.max(0.8, +(cur.uiScale - 0.05).toFixed(2));
-          void window.zhihuApi.updateSettings({ uiScale: next });
-          showToast(`界面缩放 ${Math.round(next * 100)}%`);
-          return { ...cur, uiScale: next };
-        });
+        const next = Math.max(0.8, +(settingsRef.current.uiScale - 0.05).toFixed(2));
+        void updateSettings({ uiScale: next });
+        showToast(`界面缩放 ${Math.round(next * 100)}%`);
       }
     });
 
@@ -629,11 +658,15 @@ export default function App() {
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const filteredHistory = historyList.filter(
-    (h) =>
-      !historyFilter.trim() ||
-      h.title.toLowerCase().includes(historyFilter.toLowerCase()) ||
-      h.authorName.toLowerCase().includes(historyFilter.toLowerCase())
+  const filteredHistory = useMemo(
+    () =>
+      historyList.filter(
+        (h) =>
+          !historyFilter.trim() ||
+          h.title.toLowerCase().includes(historyFilter.toLowerCase()) ||
+          h.authorName.toLowerCase().includes(historyFilter.toLowerCase())
+      ),
+    [historyList, historyFilter]
   );
 
   // Single-key shortcuts & Alt+ArrowLeft back
@@ -769,15 +802,20 @@ export default function App() {
     { id: 'history', label: '足迹', icon: <Clock className="h-[17px] w-[17px] shrink-0" strokeWidth={1.8} /> },
   ];
 
+  const isFilteredEmpty =
+    !isSearchMode && section === 'home' && rawItems.length > 0 && items.length === 0;
+
   const emptyFeedHint = isSearchMode
     ? `未找到与「${activeSearchQuery}」相关的内容，试试换个关键词`
-    : !account.loggedIn && section === 'follow'
-      ? '登录后即可同步你关注的答主最新动态'
-      : !account.loggedIn && section === 'collections'
-        ? '登录后即可查看与阅读你的知乎收藏夹'
-        : section === 'collections'
-          ? '该收藏夹下暂时没有内容'
-          : '暂无可显示的内容';
+    : isFilteredEmpty
+      ? '当前推荐内容已被过滤规则隐藏'
+      : !account.loggedIn && section === 'follow'
+        ? '登录后即可同步你关注的答主最新动态'
+        : !account.loggedIn && section === 'collections'
+          ? '登录后即可查看与阅读你的知乎收藏夹'
+          : section === 'collections'
+            ? '该收藏夹下暂时没有内容'
+            : '暂无可显示的内容';
 
   const anyModalOpen = settingsOpen || searchModalOpen || clearHistoryConfirmOpen;
 
@@ -790,18 +828,24 @@ export default function App() {
         inert={zenMode || anyModalOpen || undefined}
         className="shell-pane h-full shrink-0"
         style={{
-          width: railExpanded ? '152px' : '54px',
+          width: railExpanded ? '164px' : '54px',
           background: 'var(--bg-frame)',
         }}
       >
         <div className="flex h-full flex-col justify-between px-2 pb-2.5 pt-1.5">
           <div className="flex min-h-0 flex-1 flex-col">
-            {/* Top Brand (always jumps back to Home top) + Drag Area */}
+            {/* Top Brand (scrolls to top if already in Home; refreshes on second click) */}
             <div className="app-drag mb-1.5 flex h-9 shrink-0 items-center px-0.5">
               <button
                 type="button"
-                title="回到推荐顶部"
+                title="回到推荐顶部（已在顶部时刷新）"
                 onClick={() => {
+                  if (!isSearchMode && section === 'home') {
+                    if (feedScrollRef.current && feedScrollRef.current.scrollTop > 20) {
+                      feedScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+                      return;
+                    }
+                  }
                   setSection('home');
                   void loadSection('home', false);
                 }}
@@ -921,7 +965,10 @@ export default function App() {
               <button
                 type="button"
                 title="偏好设置 (Ctrl+,)"
-                onClick={() => setSettingsOpen(true)}
+                onClick={() => {
+                  setSettingsInitialTab('reading');
+                  setSettingsOpen(true);
+                }}
                 className="app-no-drag flex h-8 w-8 items-center justify-center rounded-lg hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-muted)' }}
               >
@@ -984,27 +1031,28 @@ export default function App() {
         className={`workspace-sheet relative flex min-h-0 min-w-0 flex-1 overflow-hidden ${!zenMode ? 'inset-workspace-sheet' : ''}`}
         style={{ background: 'var(--bg-paper)' }}
       >
-        {/* Column 2: Middle Feed / Collections / History List */}
-        {(effectiveLayoutMode === 'split' || showListPane) && (
-          <section
-            data-collapsed={effectiveLayoutMode === 'split' && zenMode ? 'true' : undefined}
-            data-dragging={dragListWidth !== null ? 'true' : undefined}
-            aria-hidden={effectiveLayoutMode === 'split' && zenMode ? true : undefined}
-            inert={effectiveLayoutMode === 'split' && zenMode ? true : undefined}
-            className="shell-pane relative h-full shrink-0 border-r"
-            style={{
-              width: effectiveLayoutMode === 'split' ? `${effectiveListWidth}px` : '100%',
-              background: 'var(--bg-list)',
-              borderColor: 'var(--border-subtle)',
-            }}
+        {/* Column 2: Middle Feed / Collections / History List (kept mounted in single mode to preserve scroll) */}
+        <section
+          data-collapsed={effectiveLayoutMode === 'split' && zenMode ? 'true' : undefined}
+          data-dragging={dragListWidth !== null ? 'true' : undefined}
+          aria-hidden={!showListPane || undefined}
+          inert={!showListPane || undefined}
+          className={`shell-pane relative h-full shrink-0 border-r ${
+            effectiveLayoutMode === 'single' && !showListPane ? 'hidden' : ''
+          }`}
+          style={{
+            width: effectiveLayoutMode === 'split' ? `${effectiveListWidth}px` : '100%',
+            background: 'var(--bg-list)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <div
+            className="flex h-full flex-col"
+            style={{ width: effectiveLayoutMode === 'split' ? `${effectiveListWidth}px` : '100%' }}
           >
-            <div
-              className="flex h-full flex-col"
-              style={{ width: effectiveLayoutMode === 'split' ? `${effectiveListWidth}px` : '100%' }}
-            >
             {/* Middle Column Top Bar */}
             <header
-              className="app-drag flex h-10 shrink-0 items-center justify-between border-b px-3.5"
+              className="app-drag flex h-11 shrink-0 items-center justify-between border-b px-4"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               <div className="flex min-w-0 items-center gap-1.5">
@@ -1034,7 +1082,7 @@ export default function App() {
                     </button>
                   </>
                 ) : (
-                  <span className="text-[13px] font-semibold tracking-tight">
+                  <span className="text-[14px] font-semibold tracking-tight">
                     {navItems.find((n) => n.id === section)?.label || '推荐'}
                   </span>
                 )}
@@ -1074,7 +1122,7 @@ export default function App() {
 
             {!isSearchMode && section === 'collections' && collections.length > 0 && (
               <div
-                className="flex gap-1.5 overflow-x-auto border-b px-3 py-2 text-xs"
+                className="flex gap-1.5 overflow-x-auto border-b px-4 py-2 text-xs"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
                 {collections.map((c) => (
@@ -1087,7 +1135,7 @@ export default function App() {
                     }}
                     className="shrink-0 rounded-full px-2.5 py-1 font-medium"
                     style={{
-                      background: activeCollectionId === c.id ? 'var(--accent)' : 'var(--bg-subtle)',
+                      background: activeCollectionId === c.id ? 'var(--accent-btn-bg, var(--accent))' : 'var(--bg-subtle)',
                       color: activeCollectionId === c.id ? '#fff' : 'var(--text-main)',
                     }}
                   >
@@ -1098,7 +1146,7 @@ export default function App() {
             )}
 
             {!isSearchMode && section === 'history' && historyList.length > 0 && (
-              <div className="border-b px-3 py-2" style={{ borderColor: 'var(--border-subtle)' }}>
+              <div className="border-b px-4 py-2" style={{ borderColor: 'var(--border-subtle)' }}>
                 <input
                   value={historyFilter}
                   onChange={(e) => setHistoryFilter(e.target.value)}
@@ -1198,16 +1246,58 @@ export default function App() {
                   style={{ color: 'var(--text-muted)' }}
                 >
                   <span className="leading-relaxed">{emptyFeedHint}</span>
-                  {!account.loggedIn && !isSearchMode && (
-                    <button
-                      type="button"
-                      onClick={() => void handleLogin()}
-                      className="rounded-lg px-3.5 py-1.5 font-medium text-white"
-                      style={{ background: 'var(--accent)' }}
-                    >
-                      登录知乎账号
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    {!account.loggedIn && !isSearchMode && (section === 'follow' || section === 'collections') && (
+                      <button
+                        type="button"
+                        onClick={() => void handleLogin()}
+                        className="rounded-lg px-3.5 py-1.5 font-medium text-white"
+                        style={{ background: 'var(--accent-btn-bg, var(--accent))' }}
+                      >
+                        登录知乎账号
+                      </button>
+                    )}
+                    {isFilteredEmpty && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSettingsInitialTab('filter');
+                          setSettingsOpen(true);
+                        }}
+                        className="rounded-lg border px-3 py-1.5 hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: 'var(--border-color)', color: 'var(--text-main)' }}
+                      >
+                        调整过滤规则
+                      </button>
+                    )}
+                    {hasMore ? (
+                      <button
+                        type="button"
+                        disabled={listLoading}
+                        onClick={() =>
+                          isSearchMode && activeSearchQuery
+                            ? void runSearch(activeSearchQuery, searchOffset)
+                            : void loadSection(section, true)
+                        }
+                        className="rounded-lg border px-3 py-1.5 hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                        style={{ borderColor: 'var(--border-color)' }}
+                      >
+                        {listLoading ? '正在加载...' : '继续加载下一页'}
+                      </button>
+                    ) : (
+                      !isSearchMode &&
+                      section !== 'collections' && (
+                        <button
+                          type="button"
+                          onClick={() => void loadSection(section, false)}
+                          className="rounded-lg border px-3 py-1.5 hover:bg-[var(--bg-hover)]"
+                          style={{ borderColor: 'var(--border-color)' }}
+                        >
+                          刷新列表
+                        </button>
+                      )
+                    )}
+                  </div>
                 </div>
               ) : (
                 <div
@@ -1220,7 +1310,7 @@ export default function App() {
                     const isHotRank = !isSearchMode && section === 'hot';
                     return (
                       <div
-                        key={`${item.key}-${idx}`}
+                        key={item.key}
                         role="button"
                         tabIndex={0}
                         data-list-key={item.key}
@@ -1239,7 +1329,7 @@ export default function App() {
                             });
                           }
                         }}
-                        className={`feed-card w-full cursor-pointer rounded-xl px-3 py-2.5 text-left ${
+                        className={`feed-card w-full cursor-pointer rounded-xl px-2 py-2.5 text-left ${
                           selected ? 'tactile-list-active' : 'hover:bg-[var(--bg-hover)]'
                         }`}
                       >
@@ -1247,22 +1337,26 @@ export default function App() {
                           {isHotRank && (
                             <span
                               className="mt-0.5 w-5 shrink-0 font-mono text-feed-summary font-bold tabular-nums"
-                              style={{ color: idx < 3 ? '#ea580c' : 'var(--text-faint)' }}
+                              style={{ color: idx < 3 ? 'var(--hot-rank-top)' : 'var(--text-faint)' }}
                             >
                               {String(idx + 1).padStart(2, '0')}
                             </span>
                           )}
                           <div className="min-w-0 flex-1">
                             <h3
-                              className="line-clamp-2 text-feed-title font-semibold"
-                              style={{ color: visited ? 'var(--text-muted)' : 'var(--text-main)' }}
+                              className={`line-clamp-2 text-feed-title ${visited ? 'font-medium' : 'font-semibold'}`}
+                              style={{
+                                color: visited
+                                  ? 'color-mix(in srgb, var(--text-main) 72%, var(--text-muted))'
+                                  : 'var(--text-main)',
+                              }}
                             >
                               {item.title}
                             </h3>
                             {item.summary && (
                               <p
                                 className="mt-1 line-clamp-2 text-feed-summary"
-                                style={{ color: 'var(--text-muted)' }}
+                                style={{ color: 'color-mix(in srgb, var(--text-main) 68%, var(--text-muted))' }}
                               >
                                 {item.summary}
                               </p>
@@ -1397,9 +1491,8 @@ export default function App() {
                 className="app-no-drag resize-sash"
               />
             )}
-            </div>
-          </section>
-        )}
+          </div>
+        </section>
 
         {/* Column 3: Right Reader Pane */}
         {showReaderPane && (
@@ -1436,28 +1529,11 @@ export default function App() {
                 );
               }}
               onBlockAuthor={async (author) => {
-                const indexedRemoved = items
-                  .map((item, index) => ({ item, index }))
-                  .filter((entry) => entry.item.authorName === author);
                 const next = await window.zhihuApi.addBlockedAuthor(author);
                 setFilterState(next);
-                setItems((prev) => prev.filter((i) => i.authorName !== author));
                 showToast(`已屏蔽作者「${author}」`, '撤销', async () => {
                   const restored = await window.zhihuApi.removeBlockedAuthor(author);
                   setFilterState(restored);
-                  if (indexedRemoved.length > 0) {
-                    setItems((prev) => {
-                      const existingKeys = new Set(prev.map((x) => x.key));
-                      const copy = [...prev];
-                      for (const { item, index } of indexedRemoved) {
-                        if (!existingKeys.has(item.key)) {
-                          copy.splice(Math.min(index, copy.length), 0, item);
-                          existingKeys.add(item.key);
-                        }
-                      }
-                      return copy;
-                    });
-                  }
                   showToast(`已取消屏蔽「${author}」`);
                 });
               }}
@@ -1487,11 +1563,18 @@ export default function App() {
       {/* Settings Modal */}
       <SettingsModal
         open={settingsOpen}
+        initialTab={settingsInitialTab}
         onClose={() => setSettingsOpen(false)}
         settings={settings}
         onUpdateSettings={updateSettings}
         onResetSettings={async () => {
+          pendingSettingsPatchRef.current = {};
+          if (settingsFlushTimerRef.current !== null) {
+            window.clearTimeout(settingsFlushTimerRef.current);
+            settingsFlushTimerRef.current = null;
+          }
           const next = await window.zhihuApi.resetSettings();
+          settingsRef.current = next;
           setSettings(next);
           showToast('已恢复默认设置');
         }}
@@ -1501,12 +1584,6 @@ export default function App() {
         filterState={filterState}
         onAddKeyword={async (kw) => {
           setFilterState(await window.zhihuApi.addFilterKeyword(kw));
-          if (settings.filterEnabled && section === 'home' && !isSearchMode) {
-            const lower = kw.toLowerCase();
-            setItems((prev) =>
-              prev.filter((item) => !`${item.title} ${item.summary}`.toLowerCase().includes(lower))
-            );
-          }
           showToast(`已屏蔽关键词：${kw}`);
         }}
         onRemoveKeyword={async (kw) => {
@@ -1546,6 +1623,10 @@ export default function App() {
             data-motion={toastPresence.state}
             aria-hidden={!toast || undefined}
             inert={!toast || undefined}
+            onPointerEnter={pauseToastTimer}
+            onPointerLeave={resumeToastTimer}
+            onFocus={pauseToastTimer}
+            onBlur={resumeToastTimer}
             className={`motion-toast tactile-pill flex items-center gap-2.5 rounded-full px-4 py-1.5 text-xs font-medium ${
               toast && activeToast.onAction ? 'pointer-events-auto' : 'pointer-events-none'
             }`}
